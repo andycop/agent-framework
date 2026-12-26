@@ -478,9 +478,9 @@ func TestJoinGroup(t *testing.T) {
 
 func TestRedactURL(t *testing.T) {
 	for in, want := range map[string]string{
-		"http://u:p@h:1/v1?key=x#f": "http://h:1/v1",
-		"http://gateway.example:4000":  "http://gateway.example:4000",
-		"":                          "",
+		"http://u:p@h:1/v1?key=x#f":   "http://h:1/v1",
+		"http://gateway.example:4000": "http://gateway.example:4000",
+		"":                            "",
 	} {
 		if got := RedactURL(in); got != want {
 			t.Errorf("RedactURL(%q) = %q", in, got)

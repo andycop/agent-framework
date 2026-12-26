@@ -106,7 +106,7 @@ A decision like the others, so it is in `decisions`, in `waiting` and in
   "entries": [{"agent": "worker-4", "task": "T7", "at": "...", "why": "...", "evidence": "...", "new": true}],   // who needs it too
   "needed_by": 2,               // tasks that need it, the first asker's included
   "new_since_answer": 1,        // entries since the person's answer that they have not seen; 0 while unanswered
-  "answers": [{"answer": "refuse", "by": "Andy", "note": "...", "at": "..."}],   // all the person gave, the last one holds
+  "answers": [{"answer": "refuse", "by": "sam", "note": "...", "at": "..."}],   // all the person gave, the last one holds
   "changeable": true,           // the person can give it another answer, also once the session has ended
   "note": "",                   // what the person typed with the answer
   "question": "Allow the website other.test, with its subdomains, ...?\nWhy: ...\nEvidence: ...\nAsked by ...", ... }

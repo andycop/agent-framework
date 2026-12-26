@@ -248,7 +248,14 @@ func TestScopeConfinesTheWorker(t *testing.T) {
 		var mu sync.Mutex
 		var first string
 		var got []string
-		f := &fake{planner: quietPlanner(&seen, tools_(tc{"add_task", `{"title":"a","calls":9,"scope":"` + scope + `"}`})),
+		quiet := quietPlanner(&seen, tools_(tc{"add_task", `{"title":"a","calls":9,"scope":"` + scope + `"}`}))
+		closing := make(chan struct{})
+		f := &fake{planner: func(m string, n int, req llm.CompletionRequest) turn {
+			if n > 0 && wakeOf(m) == 1 {
+				await(t, closing, "the worker's closing line") // wake 2 counts it
+			}
+			return quiet(m, n, req)
+		},
 			worker: func(m string, n int, req llm.CompletionRequest) turn {
 				mu.Lock()
 				defer mu.Unlock()
@@ -261,9 +268,10 @@ func TestScopeConfinesTheWorker(t *testing.T) {
 				if n == len(paths) {
 					return tools_(tc{"complete_task", `{"status":"done","result":"r"}`})
 				}
+				close(closing)
 				return text("done")
 			}}
-		_, sess := e.run(t, ctx, f, "g", e.config(func(c *Config) { c.Workers = 1 }))
+		_, sess := e.run(t, ctx, f, "g", e.config(func(c *Config) { c.Workers, c.MaxConcurrentCalls = 1, 2 }))
 		mu.Lock()
 		defer mu.Unlock()
 		wantAll(t, scope, first, want)

@@ -165,16 +165,31 @@ func (b *Board) leftText(ctx context.Context) string {
 // gate's own count, and a worker's run in progress is counted to its latest
 // call.
 func (s *session) workNow(ctx context.Context, except string) (WorkBudget, error) {
-	s.mu.Lock()
-	live := map[string]*Agent{}
-	for a := range s.live {
-		live[a.TaskID] = a
-	}
-	s.mu.Unlock()
+	live := s.liveRuns()
 	tasks, err := s.db.SessionTasks(ctx, s.sess.ID)
 	if err != nil {
 		return WorkBudget{}, err
 	}
+	return s.measure(tasks, live, except), nil
+}
+
+// liveRuns is the worker runs going now, by task. It is taken before the
+// tasks it is measured with are read: a run that ends in between is then
+// still counted, and one that ended before has its final figure in the store.
+func (s *session) liveRuns() map[string]*Agent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live := map[string]*Agent{}
+	for a := range s.live {
+		live[a.TaskID] = a
+	}
+	return live
+}
+
+// measure is where the budget stands with these tasks. It brings the
+// CallsUsed of those with a live run up to date in tasks itself: the store's
+// figure is written off the call path and can be behind what is spent.
+func (s *session) measure(tasks []store.Task, live map[string]*Agent, except string) WorkBudget {
 	w := WorkBudget{Goal: s.goal.cur.N, Total: s.cfg.Limits.MaxModelCalls}
 	s.gate.mu.Lock() // calls are counted under it, for the run and for the session
 	defer s.gate.mu.Unlock()
@@ -193,7 +208,7 @@ func (s *session) workNow(ctx context.Context, except string) (WorkBudget, error
 		}
 	}
 	w.reserve(tasks, except)
-	return w, nil
+	return w
 }
 
 // renew gives a task's next attempt a fresh share, if the budget has it.

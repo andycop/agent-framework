@@ -503,7 +503,7 @@ func TestAuxStoreFailureStopsRun(t *testing.T) {
 
 func TestEndpointOf(t *testing.T) {
 	for in, want := range map[string]string{
-		"http://gateway.example:4000/v1":                "gateway.example:4000",
+		"http://gateway.example:4000/v1":             "gateway.example:4000",
 		"https://user:secret@gw.example:8443/v1?k=x": "gw.example:8443",
 		"localhost:8080":                             "localhost:8080",
 		"user:pw@10.0.0.5:11434/v1":                  "10.0.0.5:11434",

@@ -113,26 +113,63 @@ func TestUpdateReportCaps(t *testing.T) {
 	}
 }
 
+// await waits for ch in a scripted reply, for a while: a scheduling bug fails
+// the test instead of hanging it.
+func await(t *testing.T, ch <-chan struct{}, what string) {
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Errorf("gave up waiting for %s", what)
+	}
+}
+
+// lateCalls is a store the calls made on a task have not reached yet: they
+// are written off the call path (callstate.go).
+type lateCalls struct{ store.JobStore }
+
+func (lateCalls) SetTaskCallsUsed(context.Context, string, string, int) error { return nil }
+
 // Every wake states the budget: what is used and left of each limit, and
-// once a task has ended what it was given, used and found.
+// once a task has ended what it was given, used and found. The task's figure
+// is as current as the budget's, though its worker is still at its closing
+// line and the store is behind.
 func TestBudgetInTheWake(t *testing.T) {
 	e := newEnv(t)
 	for _, rule := range []string{WakeOnCompletion, WakeQueueEmpty} {
 		var seen firsts
-		f := &fake{worker: diligentWorker, planner: func(first string, n int, req llm.CompletionRequest) turn {
-			if n == 0 {
+		closing, woken := make(chan struct{}), make(chan struct{})
+		f := &fake{worker: func(first string, n int, req llm.CompletionRequest) turn {
+			if n == 3 {
+				close(closing)
+				await(t, woken, "wake 2")
+			}
+			return diligentWorker(first, n, req)
+		}, planner: func(first string, n int, req llm.CompletionRequest) turn {
+			switch {
+			case n == 0:
 				seen.add(first)
+				if wakeOf(first) == 2 {
+					close(woken)
+				}
+			case wakeOf(first) == 1:
+				await(t, closing, "the worker's closing line")
 			}
 			return plannerPlanThenFinish("count")(first, n, req)
 		}}
-		res, _ := e.run(t, context.Background(), f, "g", e.config(func(c *Config) {
-			c.Workers, c.WakeRule = 1, rule
+		sess, err := CreateSession(context.Background(), e.db, "g", e.config(func(c *Config) {
+			c.Workers, c.WakeRule, c.MaxConcurrentCalls = 1, rule, 2
 			c.Limits.MaxModelCalls, c.Limits.MaxTasks, c.Limits.MaxPlannerWakes = 21, 5, 9
 			c.Limits.MaxWallTime = Duration(20 * time.Minute)
-		}))
+		}), store.Session{}, store.Actor{Agent: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		res, err := (&Runner{DB: lateCalls{e.runnerDB(sess.ID)}, Factory: e.factory(f)}).Run(ctx, sess.ID)
 		msgs := seen.all()
-		if res.Outcome != OutcomeGoalMet || len(msgs) != 2 {
-			t.Fatalf("%s: %+v, %d wakes", rule, res, len(msgs))
+		if err != nil || res.Outcome != OutcomeGoalMet || len(msgs) != 2 {
+			t.Fatalf("%s: %+v %v, %d wakes", rule, res, err, len(msgs))
 		}
 		wantAll(t, rule+" wake 1", msgs[0], "- Work budget, the model calls of the workers (your own are not counted): 21 in all, 0 spent, 0 reserved by 0 task(s) in flight, 21 free to allocate.",
 			"- Wall time: 0s used of 20m, 20m left.", "- Planner wakes: 1 used of 9, this one included, 8 left.", "- Tasks: 0 issued of at most 5, 5 left.")
@@ -141,12 +178,9 @@ func TestBudgetInTheWake(t *testing.T) {
 		}
 		// The worker reads, posts, reports and says its closing line: 4 of
 		// its 10 calls. Its unused 6 are back.
-		wantAll(t, rule+" wake 2", msgs[1], "- Planner wakes: 2 used of 9", "- Tasks: 1 issued of at most 5, 4 left.", "- What ended tasks cost, most recent first")
-		if rule != WakeQueueEmpty {
-			continue // the worker may still be at its closing line
-		}
-		wantAll(t, rule+" wake 2", msgs[1], "(task: calls allocated, used; findings posted):\n    T1 done: 10, 4; 1\n", "- Average used per finished task: 4.0 calls (4 for 1).",
-			"21 in all, 4 spent, 0 reserved by 0 task(s) in flight, 17 free to allocate.")
+		wantAll(t, rule+" wake 2", msgs[1], "- Planner wakes: 2 used of 9", "- Tasks: 1 issued of at most 5, 4 left.", "- What ended tasks cost, most recent first",
+			"(task: calls allocated, used; findings posted):\n    T1 done: 10, 4; 1\n", "- Average used per finished task: 4.0 calls (4 for 1).",
+			"21 in all, 4 spent, 0 reserved by 0 task(s) in flight, 17 free to allocate.", "{used 4 of 10 calls}")
 	}
 }
 

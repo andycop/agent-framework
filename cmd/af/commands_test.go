@@ -135,9 +135,9 @@ func TestRunRejectsBadToolsAndTemperature(t *testing.T) {
 
 func TestRedactURLAndSplitList(t *testing.T) {
 	for in, want := range map[string]string{
-		"http://u:p@h:1/v1?key=x#f": "http://h:1/v1",
-		"http://gateway.example:4000":  "http://gateway.example:4000",
-		"http://%zz":                "",
+		"http://u:p@h:1/v1?key=x#f":   "http://h:1/v1",
+		"http://gateway.example:4000": "http://gateway.example:4000",
+		"http://%zz":                  "",
 	} {
 		if got := redactURL(in); got != want {
 			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)

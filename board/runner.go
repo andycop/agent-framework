@@ -771,7 +771,8 @@ func (s *session) wakePlanner(ctx context.Context, why wakeReason) bool {
 		quiet := c.Active() == 0 && c.Waiting == 0 && pending == 0
 		agent := &Agent{Role: RolePlanner, Name: RolePlanner, RunID: newRunID(RolePlanner), Wake: s.wakes}
 		s.logf("planner wake %d: %s", s.wakes, reason)
-		view, st, err := s.board.View(ctx, s.cfg.PlannerVisibility, Viewer{Role: RolePlanner, Name: agent.Name})
+		live := s.liveRuns()
+		st, err := s.db.GetBoard(ctx, s.sess.ID)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.fail(fmt.Errorf("read board: %w", err))
@@ -787,7 +788,7 @@ func (s *session) wakePlanner(ctx context.Context, why wakeReason) bool {
 		}
 		// What every wake carries besides the board: the budget and the
 		// report so far (planreport.go).
-		now, err := s.budgetNow(ctx, st)
+		now, err := s.budgetNow(ctx, st, live)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.fail(fmt.Errorf("measure the budget: %w", err))
@@ -817,6 +818,7 @@ func (s *session) wakePlanner(ctx context.Context, why wakeReason) bool {
 			msg = PlannerRoundMessage(briefText(s.brief, RolePlanner), s.wakes, s.cfg.Limits.MaxPlannerWakes, reason, s.rejection,
 				budget, reportSoFar, RenderPlannerWake(st, rounds, fresh, s.cfg.PlannerVisibility))
 		} else {
+			view := RenderBoard(st, s.cfg.PlannerVisibility, Viewer{Role: RolePlanner, Name: agent.Name})
 			msg = PlannerMessage(briefText(s.brief, RolePlanner), s.wakes, s.cfg.Limits.MaxPlannerWakes, reason, s.rejection, budget, reportSoFar, view)
 		}
 		msg += followOnText(s.goal, st, s.wakes == 1)

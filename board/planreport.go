@@ -187,13 +187,12 @@ func spanText(d time.Duration) string {
 }
 
 // budgetNow measures the goal's budget for a planner wake (s.wakes already
-// counts it) from the board as it stands.
-func (s *session) budgetNow(ctx context.Context, st store.BoardState) (wakeBudget, error) {
+// counts it) from the board as it stands, and brings the calls used in st's
+// tasks up to date with it, so that the wake shows one set of figures. live
+// is the worker runs that were going when st was read (liveRuns).
+func (s *session) budgetNow(ctx context.Context, st store.BoardState, live map[string]*Agent) (wakeBudget, error) {
 	l := s.cfg.Limits
-	work, err := s.workNow(ctx, "")
-	if err != nil {
-		return wakeBudget{}, err
-	}
+	work := s.measure(st.Tasks, live, "")
 	w := wakeBudget{Work: work, Costs: taskCosts(st, s.goal.cur.N), Wall: s.wall.Used(), MaxWall: time.Duration(l.MaxWallTime),
 		Wakes: s.wakes, MaxWakes: l.MaxPlannerWakes, Tasks: s.tasksUsed(st), MaxTasks: l.MaxTasks,
 		Calls: work.Planner, MaxCalls: PlannerCallLimit(s.cfg)}
