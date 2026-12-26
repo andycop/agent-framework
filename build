@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Build release binaries of af into dist/, through ./dev (Go is not needed on
+# the host).
+#
+#   ./build                 all targets
+#   ./build linux/amd64     one target (several may be given)
+#
+# Binaries are static (CGO off), built with -trimpath and stripped
+# (-ldflags "-s -w"). cmd/affwd, the Linux sandbox forwarder, is not built
+# here; build it with ./dev go build -o bin/affwd ./cmd/affwd.
+set -euo pipefail
+
+all=(linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64)
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$repo_dir"
+
+die() {
+	echo "build: $*" >&2
+	exit 1
+}
+
+# out prints the dist/ file name for a target such as windows/amd64.
+out() {
+	local os="${1%/*}" arch="${1#*/}" ext=""
+	[ "$os" = windows ] && ext=".exe"
+	echo "dist/af-${os}-${arch}${ext}"
+}
+
+targets=("$@")
+if [ "${#targets[@]}" -eq 0 ]; then
+	targets=("${all[@]}")
+fi
+for t in "${targets[@]}"; do
+	case " ${all[*]} " in
+	*" $t "*) ;;
+	*) die "unknown target $t (known: ${all[*]})" ;;
+	esac
+done
+
+mkdir -p dist
+specs=()
+for t in "${targets[@]}"; do
+	specs+=("$t=$(out "$t")")
+done
+
+# One container for all targets. Each spec is os/arch=output.
+# shellcheck disable=SC2016 # expanded inside the container, not here
+./dev sh -c '
+	set -e
+	for spec in "$@"; do
+		target="${spec%%=*}"
+		file="${spec#*=}"
+		echo "building ${file}" >&2
+		CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
+			go build -trimpath -ldflags "-s -w" -o "$file" ./cmd/af
+	done
+' sh "${specs[@]}"
+
+printf '%-28s %12s\n' FILE BYTES
+for t in "${targets[@]}"; do
+	f="$(out "$t")"
+	[ -f "$f" ] || die "missing $f"
+	printf '%-28s %12s\n' "$f" "$(wc -c <"$f" | tr -d ' ')"
+done

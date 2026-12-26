@@ -1,0 +1,17 @@
+# The image the box runs commands in ("./run app box-image" builds it, with no
+# files from here): the image ./run uses for everything, and what it lacks of
+# curl, jq, python3, git, wget and ripgrep. Nothing can be installed in the box
+# itself: it is on no network, and its root file system is read-only.
+ARG BASE
+FROM ${BASE}
+RUN set -eu; \
+	missing=; \
+	need() { command -v "$1" >/dev/null || missing="$missing $2"; }; \
+	need curl curl; need jq jq; need python3 python3; need git git; need wget wget; need rg ripgrep; \
+	[ -e /etc/ssl/certs/ca-certificates.crt ] || missing="$missing ca-certificates"; \
+	echo "adding:${missing:- nothing}"; \
+	[ -z "$missing" ] || { \
+		apt-get update; \
+		apt-get install -y --no-install-recommends $missing; \
+		rm -rf /var/lib/apt/lists/*; \
+	}

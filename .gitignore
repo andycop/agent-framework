@@ -1,0 +1,31 @@
+# build output
+/bin/
+/af
+
+# local databases and scratch
+*.db
+*.db-shm
+*.db-wal
+/tmp/
+
+# environment
+.env
+.env.*
+
+# editors
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# sandbox corpus snapshots and run data
+/corpus/
+/data/
+/known-state/
+/archive/
+
+# release binaries from ./build
+/dist/
+
+# browser automation scratch
+/.playwright-mcp/

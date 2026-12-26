@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Run a command inside a Go container. Go is not installed on the host.
+#
+#   ./dev go test ./...
+#   ./dev go build -o bin/af ./cmd/af
+#   ./dev bin/af runs
+#
+# Only this repo is mounted read-write. The sibling ../Norma checkout (consumed
+# through a go.mod replace directive) is mounted read-only beside it. Nothing
+# else from the parent directory is visible inside the container. Module and
+# build caches live in a named volume so repeat runs are fast.
+#
+# Environment passed through: AF_BASE_URL, AF_MODEL, and AF_API_KEY (with
+# podman on a file descriptor, never in the container's stored settings).
+# Override the image with AF_GO_IMAGE.
+set -euo pipefail
+
+image="${AF_GO_IMAGE:-docker.io/library/golang:1.26-bookworm}"
+cache_volume="agent-framework-gocache"
+
+engine="docker"
+if command -v podman >/dev/null 2>&1; then
+	engine="podman"
+fi
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+parent_dir="$(dirname "$repo_dir")"
+repo_name="$(basename "$repo_dir")"
+
+# Folders that hold foreign code (corpus/ snapshots, tmp/ scratch copies)
+# get a stub go.mod if they have none, so "go vet ./..." and friends skip
+# them instead of compiling Go files that are not this repo's.
+for d in corpus tmp; do
+	if [ -d "${repo_dir}/${d}" ] && [ ! -e "${repo_dir}/${d}/go.mod" ] && [ ! -L "${repo_dir}/${d}/go.mod" ]; then
+		printf '%s\n' "// Keeps the Go tools of the parent module out of this folder (foreign code)." "module ${d}" \
+			>"${repo_dir}/${d}/go.mod"
+	fi
+done
+
+# SELinux hosts need a relabel suffix on bind mounts; elsewhere it is omitted.
+label=""
+if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+	label=":z"
+fi
+
+args=(run --rm -i)
+if [ -t 0 ] && [ -t 1 ]; then
+	args+=(-t)
+fi
+
+# Rootless podman maps container root to the invoking user, so files written
+# into the mount stay owned by you. Plain docker needs an explicit --user.
+if [ "$engine" = "docker" ]; then
+	args+=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
+fi
+
+args+=(
+	-v "${repo_dir}:/src/${repo_name}${label}"
+	-v "${parent_dir}/Norma:/src/Norma:ro${label:+,${label#:}}"
+	-v "${cache_volume}:/cache"
+	-e GOMODCACHE=/cache/mod
+	-e GOCACHE=/cache/build
+	-e GOTOOLCHAIN=auto
+	-e CGO_ENABLED=0
+	-w "/src/${repo_name}"
+)
+
+for v in AF_BASE_URL AF_MODEL; do
+	if [ -n "${!v:-}" ]; then
+		args+=(-e "$v")
+	fi
+done
+# The key: with podman it goes in on file descriptor 3 (--preserve-fds) and
+# is exported by a small entry, so it never shows in "podman inspect".
+# Docker has no --preserve-fds, so there it still goes in with -e.
+key_fd=0
+if [ -n "${AF_API_KEY:-}" ]; then
+	case "$AF_API_KEY" in *$'\n'* | *$'\r'*)
+		echo "dev: AF_API_KEY holds a line break; refusing to pass it" >&2
+		exit 1
+		;;
+	esac
+	if [ "$engine" = "podman" ]; then
+		key_fd=1
+		args+=(--preserve-fds 1)
+	else
+		args+=(-e AF_API_KEY)
+	fi
+fi
+
+# Use the host network so a model server on localhost is reachable.
+args+=(--network host)
+
+if [ "$#" -eq 0 ]; then
+	set -- bash
+fi
+
+if [ "$key_fd" = 1 ]; then
+	# shellcheck disable=SC2016 # expanded by the container's shell
+	exec "$engine" "${args[@]}" "$image" sh -c '
+		IFS= read -r line <&3 || [ -n "$line" ]
+		export AF_API_KEY="${line#AF_API_KEY=}"
+		line=""
+		exec 3<&-
+		exec "$@"' dev "$@" 3< <(printf 'AF_API_KEY=%s\n' "$AF_API_KEY")
+fi
+exec "$engine" "${args[@]}" "$image" "$@"

@@ -1,0 +1,1791 @@
+#!/usr/bin/env bash
+# Run af inside a locked-down container against a snapshot of a code base.
+#
+#   ./run snapshot <git-repo> [name] [ref]  copy committed files (default ref HEAD) into corpus/<name>
+#                                      (name may be group/part; "./run group" then sees every part)
+#   ./run check <name>                 probe the sandbox and print what it can and cannot do
+#   ./run gateway up|down|status       start or stop the forwarder to the model gateway
+#   ./run <name> --task "..." [flags]  af run against corpus/<name>; results in data/af.db (AF_DATA: another folder)
+#   ./run app up [--setup] [--agent-may-start]  start the viewer (af serve --write) in a container; prints its address
+#   ./run app url [--new]              print the viewer's durable address (--new: replace it; restarts a running app)
+#   ./run app down|status|check        stop it, show it, probe its sandbox
+#   ./run app box-image                build the image commands run in, with curl, jq, python3, git, wget and ripgrep
+#   ./run app known save [--db] [--replace]  keep the settings (--db: and the database, app down) as the known state
+#   ./run app reset [--seed] [--no-export]   move the app's state to an archive folder and start from the known state
+#
+# What the container gets:
+#   /af      the binary, read-only
+#   /corpus  corpus/<name>, read-only
+#   /data    data/, read-write (the SQLite file)
+# and nothing else: no source tree, no home directory, a read-only root
+# filesystem, no capabilities, a non-root user, and resource limits.
+#
+# Network: the container joins an INTERNAL network (default "af-sandbox"). It
+# can reach other containers on that network and nothing else: not the host,
+# not the LAN, not the internet. "./run gateway up" starts a forwarder on that
+# network under the name "gateway" that relays to ONE fixed address, taken from
+# AF_GATEWAY_TARGET (host:port of the model gateway). Runs then use
+# AF_BASE_URL=http://gateway:<port>/v1. Without the forwarder, runs fail closed.
+#
+# Environment: AF_BASE_URL, AF_MODEL, AF_API_KEY are passed through. A .env
+# file beside this script supplies AF_* values that are not already set.
+# Overrides: AF_NETWORK, AF_RUN_IMAGE, AF_MEMORY, AF_CPUS, AF_DATA (the data
+# folder mounted at /data, default data/; it must exist when given).
+#
+# The app container ("./run app up") runs af serve --write and every run,
+# fork, board session and chat started from the page, under the same
+# lock-down as a run, on the same internal network:
+#   /app/af      the binary (AF_APP_BIN, default bin/af), read-only
+#   /app/corpus  corpus/, read-only (runs pick a snapshot under it)
+#   /app/data    data/ (AF_APP_DATA), read-write: the database and settings.json
+#   /app/known   known-state/ beside the data folder (AF_APP_KNOWN), read-only,
+#                when it exists: the settings.json (and af.db) that "app reset"
+#                goes back to and Settings compares with
+# The viewer port (AF_APP_PORT, default 47821; 8700 to 8900 refused) is
+# published on the host's 127.0.0.1 only. The model gateway is reached only
+# through forwarders. The default endpoint uses af-gateway ("./run gateway
+# up"): AF_BASE_URL inside is http://gateway:<port of AF_GATEWAY_TARGET>
+# plus the path of AF_BASE_URL (or AF_APP_BASE_URL as given). Each named
+# endpoint in the settings file gets a forwarder per host, started and
+# stopped with the app, that carries the endpoint's own host name on the
+# internal network (AF_APP_RESOLVE="host=ip,..." pins the address). The
+# keys (AF_API_KEY and each AF_KEY_<NAME> an endpoint names) are handed over
+# after start as VAR=value lines through a pipe into a file on the
+# container's /tmp (memory), read into af serve's environment and deleted,
+# so they are in neither the image, any container's stored configuration
+# ("podman inspect") nor any disk. Other overrides: AF_APP_NAME (default
+# af-app), AF_APP_DB (file name in the data folder, default af.db),
+# AF_APP_JAIL (on by default: every job starts in the job sandbox, see
+# docs/job-isolation.md; off runs them unsandboxed), AF_APP_ADDRESS (durable
+# by default: one address kept in the data folder's viewer-token file; once:
+# addresses that work once, within a minute).
+#
+# Web pages: "app up" also starts the fetcher, <app name>-fetcher, the one
+# container that asks public websites for pages, and only when af serve does
+# (with a random token made at each start). It is on the outside and the
+# internal network, listens on the internal one on AF_APP_FETCHER_PORT
+# (default 47799), and refuses what is not a public address or not one of the
+# sites af serve names (package web). Jobs cannot connect to it. It is also
+# the proxy through which commands in the box reach the same sites, for the
+# sessions that allow it (box.network): on a socket in the volume
+# <app name>-proxy, which only it and the box have.
+#
+# Commands: "app up" also starts the box, <app name>-box, where the shell
+# commands of sessions that may run any are run (package box). It is on no
+# network, and that proxy socket is its one way out; it has no key, a read-only root file system and a read-only corpus/;
+# af serve asks it over a socket in the volume of the same name, with a token
+# made at each start. Every worker is a user of its own in it, for which it
+# keeps four capabilities (CHOWN, SETUID, SETGID, KILL); the commands have
+# none. AF_APP_BOX_IMAGE is its image (default: the one "app box-image" builds
+# when it has been built, otherwise the one above; it needs sh and
+# whatever the commands are to use), AF_APP_BOX_CPUS (2) and AF_APP_BOX_PIDS
+# (512) limit it, AF_APP_BOX_WORK (2g) is the room for all copies and
+# AF_APP_BOX_MEMORY (2g) the memory for the commands. The copies are kept in
+# memory, so the container's own limit is the two together.
+set -euo pipefail
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+corpus_dir="${repo_dir}/corpus"
+data_dir="${repo_dir}/data"
+network="${AF_NETWORK:-af-sandbox}"
+image="${AF_RUN_IMAGE:-docker.io/library/golang:1.26-bookworm}"
+
+# Load AF_* settings from .env without overriding the caller's environment.
+if [ -f "${repo_dir}/.env" ]; then
+	while IFS='=' read -r k v; do
+		case "$k" in
+		AF_*) [ -n "${!k:-}" ] || export "$k=$v" ;;
+		esac
+	done <"${repo_dir}/.env"
+fi
+network="${AF_NETWORK:-$network}"
+image="${AF_RUN_IMAGE:-$image}"
+# AF_DATA: the data folder (database) for runs and, unless AF_APP_DATA says
+# otherwise, the app; default data/ beside this script. Use a scratch folder
+# for tests: a run writes its record into the database there.
+data_dir="${AF_DATA:-$data_dir}"
+
+engine="docker"
+if command -v podman >/dev/null 2>&1; then
+	engine="podman"
+fi
+
+die() {
+	echo "run: $*" >&2
+	exit 1
+}
+
+usage() {
+	sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	exit 2
+}
+
+# snapshot copies only files committed at HEAD. Untracked and ignored files
+# (.env, build output, .git itself) never enter the corpus.
+# stub_go_mod gives a folder that holds foreign code (corpus snapshots) its
+# own go.mod, if it has none, so this repo's Go tools ("go vet ./...") skip
+# it instead of compiling whatever Go files a snapshot brings. ./dev does the
+# same for corpus/ and tmp/ before every command.
+stub_go_mod() {
+	local dir="$1"
+	[ -e "${dir}/go.mod" ] || [ -L "${dir}/go.mod" ] && return 0
+	printf '%s\n' "// Keeps the Go tools of the parent module out of this folder (foreign code)." "module $(basename "$dir")" >"${dir}/go.mod"
+}
+
+snapshot() {
+	local src="${1:-}" name="${2:-}" ref="${3:-HEAD}"
+	[ -n "$src" ] || usage
+	git -C "$src" rev-parse --git-dir >/dev/null 2>&1 || die "$src is not a git repository"
+	src="$(git -C "$src" rev-parse --show-toplevel)"
+	[ -n "$name" ] || name="$(basename "$src")"
+	# A name may be "group/part" so several repos sit under one corpus.
+	case "$name" in
+	*/*/* | /* | */ | .* | */.* | "") die "bad snapshot name: $name" ;;
+	esac
+	local dest="${corpus_dir}/${name}"
+	[ ! -e "$dest" ] || die "$dest already exists; remove it or choose another name"
+	git -C "$src" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null || die "no such ref in $src: $ref"
+	mkdir -p "$dest"
+	stub_go_mod "$corpus_dir"
+	git -C "$src" archive --format=tar "$ref" | tar -x -C "$dest"
+	chmod -R a-w "$dest"
+	local sha count
+	sha="$(git -C "$src" rev-parse --short "$ref")"
+	count="$(find "$dest" -type f | wc -l)"
+	echo "snapshot ${name}: ${count} files from ${src} at ${ref} (${sha})"
+	if [ "$ref" = HEAD ] && [ -n "$(git -C "$src" status --porcelain)" ]; then
+		echo "note: the working tree has uncommitted changes; they are NOT in the snapshot"
+	fi
+	# Committed files that look like secrets still end up in front of the model.
+	local suspects
+	suspects="$(cd "$dest" && find . -type f \( -name '.env' -o -name '.env.*' -o -name '*.pem' \
+		-o -name '*.key' -o -name '*.p12' -o -name '*.pfx' -o -name 'id_rsa*' -o -name 'id_ed25519*' \
+		-o -iname '*secret*' -o -iname '*credential*' -o -name '.vault-token*' -o -name '.npmrc' \
+		-o -name '.netrc' \) | sort)"
+	if [ -n "$suspects" ]; then
+		echo "WARNING: committed files that may hold secrets (the model can read them):"
+		while IFS= read -r f; do echo "  $f"; done <<<"$suspects"
+	fi
+}
+
+ensure_network() {
+	if ! "$engine" network inspect "$network" >/dev/null 2>&1; then
+		"$engine" network create --internal "$network" >/dev/null
+		echo "created internal network ${network}" >&2
+	fi
+}
+
+# internal_subnet prints the internal network's IPv4 subnet ("a.b.c.d/n").
+internal_subnet() {
+	"$engine" network inspect "$network" --format '{{range .Subnets}}{{.Subnet}} {{end}}' 2>/dev/null |
+		tr ' ' '\n' | grep -E '^[0-9.]+/[0-9]+$' | sed -n 1p
+}
+
+# internal_ip is the part of an entry that finds the container's own address
+# on the internal network (NET, BITS) in /proc/net/fib_trie.
+# shellcheck disable=SC2016 # expanded by the container's shell
+internal_ip='
+	ip="$(awk -v net="$NET" -v bits="$BITS" "
+		function n(s,  p) { split(s, p, \".\"); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
+		BEGIN { size = 2 ^ (32 - bits); base = int(n(net) / size) }
+		/^ *[|]-- / { last = \$2; next }
+		/[/]32 host LOCAL/ { if (last != \"\" && int(n(last) / size) == base) { print last; exit } }
+	" /proc/net/fib_trie)"
+	if [ -z "$ip" ]; then echo "no address on the internal network $NET/$BITS" >&2; exit 1; fi'
+
+# fwd_entry is a forwarder's entry: it runs one affwd per "port=ip:port"
+# argument listening on its internal address only, so containers on the
+# outside network cannot use it as a relay.
+# shellcheck disable=SC2016 # expanded by the forwarder's shell
+fwd_entry="${internal_ip}"'
+	for s; do /affwd -listen "$ip:${s%%=*}" -target "${s#*=}" & done
+	wait'
+
+# fetch_entry is the fetcher's: it waits for its token, which reaches it as
+# af serve's keys do (a file in the container's memory, deleted once read),
+# finds its internal address as fwd_entry does and becomes affwd.
+# shellcheck disable=SC2016 # expanded by the fetcher's shell
+fetch_entry='
+	i=0
+	while [ ! -e /tmp/ready ]; do
+		i=$((i + 1))
+		if [ "$i" -gt 150 ]; then echo "fetcher: no token handed over within 30 seconds" >&2; exit 1; fi
+		sleep 0.2
+	done
+	read -r AF_FETCH_TOKEN </tmp/token
+	rm -f /tmp/token /tmp/ready
+	export AF_FETCH_TOKEN'"${internal_ip}"'
+	exec /affwd -listen "$ip:$1" -fetch -proxy /proxy/proxy.sock'
+
+# box_entry is the box's: the token reaches it as the fetcher's does, in a
+# folder that only the box itself can enter.
+# shellcheck disable=SC2016 # expanded by the box's shell
+box_entry='
+	i=0
+	while [ ! -e /box/ready ]; do
+		i=$((i + 1))
+		if [ "$i" -gt 150 ]; then echo "box: no token handed over within 30 seconds" >&2; exit 1; fi
+		sleep 0.2
+	done
+	read -r AF_BOX_TOKEN </box/token
+	rm -f /box/token /box/ready
+	export AF_BOX_TOKEN
+	exec /affwd -box /box/link/box.sock -corpus /box/corpus -work /work -procs "$1" -proxy /box/proxy/proxy.sock'
+
+# set_fwd_net_env fills the global array "netenv" with the -e options
+# fwd_entry needs.
+set_fwd_net_env() {
+	local sub
+	sub="$(internal_subnet)"
+	[ -n "$sub" ] || die "cannot read the subnet of the internal network ${network}"
+	netenv=(-e "NET=${sub%/*}" -e "BITS=${sub#*/}")
+}
+
+# key_fd_entry is the entry for "./run <name>" with podman: it reads
+# VAR=value lines (AF_API_KEY or AF_KEY_<NAME> only) from file descriptor 3,
+# which podman passes through with --preserve-fds, exports them, closes the
+# descriptor and runs the command. The key is never in the container's
+# stored configuration ("podman inspect"), unlike -e.
+# shellcheck disable=SC2016 # expanded by the container's shell
+key_fd_entry='
+	while IFS= read -r line <&3 || [ -n "$line" ]; do
+		name="${line%%=*}"
+		case "$name" in AF_API_KEY | AF_KEY_*) ;; *) continue ;; esac
+		case "$name" in *[!A-Z0-9_]*) continue ;; esac
+		export "$name=${line#*=}"
+	done
+	line=""
+	exec 3<&-
+	exec "$@"'
+
+# gateway manages the forwarder: the one container that sits on both the
+# sandbox network and an outside network. It relays TCP to a single address.
+gateway() {
+	local fwd="af-gateway"
+	case "${1:-}" in
+	up)
+		local target="${AF_GATEWAY_TARGET:-}" host port ip
+		[ -n "$target" ] || die "set AF_GATEWAY_TARGET=host:port (the model gateway)"
+		host="${target%:*}"
+		port="${target##*:}"
+		case "$port" in
+		"" | *[!0-9]*) die "AF_GATEWAY_TARGET must be host:port" ;;
+		esac
+		# Resolve on the host once, so the forwarder is pinned to one address.
+		ip="$(getent ahostsv4 "$host" | awk 'NR==1{print $1}')"
+		[ -n "$ip" ] || die "cannot resolve $host"
+		[ -x "${repo_dir}/bin/affwd" ] || die "bin/affwd is missing; build it with: ./dev go build -o bin/affwd ./cmd/affwd"
+		ensure_network
+		"$engine" rm -f "$fwd" >/dev/null 2>&1 || true
+		local label=""
+		if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+			label=",z"
+		fi
+		local uopt=()
+		if [ "$engine" = "podman" ]; then
+			uopt=(--userns=keep-id)
+		fi
+		set_fwd_net_env
+		"$engine" run -d --name "$fwd" --init \
+			--network "${AF_OUTSIDE_NETWORK:-podman}" \
+			--network "${network}:alias=gateway" \
+			--read-only --cap-drop=ALL --security-opt no-new-privileges \
+			--memory 128m --pids-limit 64 \
+			--user "$(id -u):$(id -g)" "${uopt[@]}" "${netenv[@]}" \
+			-v "${repo_dir}/bin/affwd:/affwd:ro${label}" \
+			"$image" sh -c "$fwd_entry" fwd "${port}=${ip}:${port}" >/dev/null
+		echo "forwarder up: gateway:${port} -> ${host} (${ip}:${port})"
+		echo "use: AF_BASE_URL=http://gateway:${port}/v1"
+		;;
+	down)
+		"$engine" rm -f "$fwd" >/dev/null 2>&1 || true
+		echo "forwarder down"
+		;;
+	status)
+		"$engine" ps --filter "name=^${fwd}\$" --format '{{.Names}}  {{.Status}}  {{.Command}}' | grep . || echo "forwarder is not running"
+		;;
+	*) usage ;;
+	esac
+}
+
+# resolve_data_dir makes AF_DATA absolute (a relative path would reach the
+# engine as a volume name) and refuses one that does not exist. The default
+# data/ folder is created on first use.
+resolve_data_dir() {
+	if [ -z "${AF_DATA:-}" ]; then
+		mkdir -p "$data_dir"
+		chmod 700 "$data_dir"
+	fi
+	[ -d "$data_dir" ] || die "AF_DATA ${data_dir} is not an existing folder; create it first"
+	data_dir="$(cd "$data_dir" && pwd -P)"
+}
+
+# sandbox_args fills the global array "args" with the container options.
+sandbox_args() {
+	local name="$1"
+	[ -d "${corpus_dir}/${name}" ] || die "no snapshot corpus/${name}; create it with: ./run snapshot <git-repo> ${name}"
+	[ -x "${repo_dir}/bin/af" ] || die "bin/af is missing; build it with: ./dev go build -o bin/af ./cmd/af"
+	resolve_data_dir
+	ensure_network
+
+	local label=""
+	if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+		label=",z"
+	fi
+
+	args=(run --rm -i
+		--network "$network"
+		--read-only
+		--tmpfs "/tmp:rw,noexec,nosuid,size=64m"
+		--cap-drop=ALL
+		--security-opt no-new-privileges
+		--memory "${AF_MEMORY:-2g}"
+		--cpus "${AF_CPUS:-2}"
+		--pids-limit 256
+		--user "$(id -u):$(id -g)"
+		-e HOME=/tmp
+		-v "${repo_dir}/bin/af:/af:ro${label}"
+		-v "${corpus_dir}/${name}:/corpus:ro${label}"
+		-v "${data_dir}:/data:rw${label}"
+		-w /data
+	)
+	# Rootless podman: keep the invoking uid inside the container so /data is
+	# writable without the process being root in there.
+	if [ "$engine" = "podman" ]; then
+		args+=(--userns=keep-id)
+	fi
+	for v in AF_BASE_URL AF_MODEL; do
+		if [ -n "${!v:-}" ]; then
+			args+=(-e "$v")
+		fi
+	done
+	# Docker has no --preserve-fds: there the key still goes in with -e and
+	# shows in "docker inspect" while the run lasts.
+	if [ "$engine" != "podman" ] && [ -n "${AF_API_KEY:-}" ]; then
+		args+=(-e AF_API_KEY)
+	fi
+}
+
+# check runs probes under exactly the options a real run uses.
+check() {
+	local name="${1:-}"
+	[ -n "$name" ] || usage
+	sandbox_args "$name"
+	# shellcheck disable=SC2016 # expanded by the container's shell
+	"$engine" "${args[@]}" "$image" sh -c '
+		probe() { # probe <label> <expected: ok|blocked> <command...>
+			label="$1"; want="$2"; shift 2
+			if "$@" >/dev/null 2>&1; then got=ok; else got=blocked; fi
+			if [ "$got" = "$want" ]; then mark=PASS; else mark=FAIL; fi
+			printf "%s  %-44s %s\n" "$mark" "$label" "$got"
+			[ "$mark" = PASS ] || failed=1
+		}
+		failed=0
+		echo "user: $(id -u):$(id -g)  corpus files: $(find /corpus -type f | wc -l)"
+		probe "read the corpus"                    ok      ls /corpus
+		probe "write to the corpus"                blocked sh -c "echo x > /corpus/.probe"
+		probe "write to the root filesystem"       blocked sh -c "echo x > /probe"
+		probe "overwrite the binary"               blocked sh -c "echo x > /af"
+		probe "write to /data"                     ok      sh -c "echo x > /data/.probe && rm /data/.probe"
+		probe "see the host home directory"        blocked ls /home/'"$(id -un)"'
+		probe "reach the internet (1.1.1.1:443)"   blocked timeout 4 bash -c "exec 3<>/dev/tcp/1.1.1.1/443"
+		probe "resolve an outside name"            blocked timeout 4 getent hosts example.com
+		probe "reach the host gateway"             blocked timeout 4 bash -c "exec 3<>/dev/tcp/$(ip route 2>/dev/null | sed -n "s/^default via \([^ ]*\).*/\1/p" | head -1 | grep . || echo 10.0.2.2)/22"
+		probe "gain capabilities (chown)"          blocked chown 0:0 /tmp
+		exit $failed
+	'
+}
+
+# --- the app container -------------------------------------------------------
+
+app_name="${AF_APP_NAME:-af-app}"
+app_port="${AF_APP_PORT:-47821}"
+app_bin="${AF_APP_BIN:-${repo_dir}/bin/af}"
+app_data="${AF_APP_DATA:-${data_dir}}"
+app_db="${AF_APP_DB:-af.db}"
+app_known="${AF_APP_KNOWN:-}"
+app_fetcher="${app_name}-fetcher"
+app_fetcher_port="${AF_APP_FETCHER_PORT:-47799}"
+app_box="${app_name}-box" # the container and the volume with its socket
+app_proxy="${app_name}-proxy" # the volume with the proxy's, for the fetcher and the box
+app_box_built="localhost/af-box:latest" # what "app box-image" makes
+app_box_image="${AF_APP_BOX_IMAGE:-}"    # empty: app_start_box chooses
+app_box_tools=(curl jq python3 git wget rg)
+app_box_memory="${AF_APP_BOX_MEMORY:-2g}"
+app_box_work="${AF_APP_BOX_WORK:-2g}"
+app_box_cpus="${AF_APP_BOX_CPUS:-2}"
+app_box_pids="${AF_APP_BOX_PIDS:-512}"
+# Inside the container only (its /tmp is memory and private to it).
+app_sock="/tmp/af-serve/claim.sock"
+app_keydir="/tmp/af-key"
+
+# size_bytes prints a size such as 512m or 2g in bytes, or fails.
+size_bytes() {
+	local n="${1%[kKmMgG]}" unit=1
+	case "$1" in
+	*[kK]) unit=1024 ;;
+	*[mM]) unit=1048576 ;;
+	*[gG]) unit=1073741824 ;;
+	esac
+	[[ "$n" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+	echo $((n * unit))
+}
+
+check_app_settings() {
+	local v
+	for v in AF_APP_BOX_MEMORY="$app_box_memory" AF_APP_BOX_WORK="$app_box_work"; do
+		if ! size_bytes "${v#*=}" >/dev/null || [ "$(size_bytes "${v#*=}")" -lt 67108864 ]; then
+			die "${v%%=*} must be a size of at least 64m, such as 512m or 2g"
+		fi
+	done
+	if [[ ! "$app_box_pids" =~ ^[1-9][0-9]{0,6}$ ]] || [ "$app_box_pids" -lt 64 ]; then
+		die "AF_APP_BOX_PIDS must be a number of at least 64"
+	fi
+	[[ "$app_box_cpus" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "AF_APP_BOX_CPUS must be a number, such as 2 or 0.5"
+	case "$app_port" in
+	"" | *[!0-9]*) die "AF_APP_PORT must be a port number" ;;
+	esac
+	if [ "$app_port" -lt 1024 ] || [ "$app_port" -gt 65535 ]; then
+		die "AF_APP_PORT must be between 1024 and 65535"
+	fi
+	if [ "$app_port" -ge 8700 ] && [ "$app_port" -le 8900 ]; then
+		die "AF_APP_PORT ${app_port} is in 8700 to 8900, which is kept for other services; choose another"
+	fi
+	case "$app_fetcher_port" in
+	"" | *[!0-9]*) die "AF_APP_FETCHER_PORT must be a port number" ;;
+	esac
+	if [ "$app_fetcher_port" -lt 1024 ] || [ "$app_fetcher_port" -gt 65535 ] || [ "$app_fetcher_port" -eq "$app_port" ]; then
+		die "AF_APP_FETCHER_PORT must be between 1024 and 65535, and not the viewer's port"
+	fi
+	case "$app_name" in
+	"" | *[!A-Za-z0-9_.-]*) die "AF_APP_NAME must be letters, digits, dot, dash or underscore" ;;
+	esac
+	case "$app_db" in
+	"" | */* | .*) die "AF_APP_DB must be a plain file name in the data folder" ;;
+	esac
+}
+
+# resolve_app_paths makes AF_APP_BIN and AF_APP_DATA absolute (a relative
+# path would reach the engine as a volume name) and refuses one that does
+# not exist. The default data/ folder is created on first use, as for runs.
+resolve_app_paths() {
+	if [ -z "${AF_APP_DATA:-}" ] && [ -z "${AF_DATA:-}" ]; then
+		mkdir -p "$app_data"
+	fi
+	[ -d "$app_data" ] || die "AF_APP_DATA ${app_data} is not an existing folder; create it first"
+	app_data="$(cd "$app_data" && pwd -P)"
+	if [ ! -f "$app_bin" ]; then
+		if [ -n "${AF_APP_BIN:-}" ]; then
+			die "AF_APP_BIN ${app_bin} is not an existing file"
+		fi
+		die "${app_bin} is missing; build it with: ./dev go build -o bin/af ./cmd/af"
+	fi
+	[ -x "$app_bin" ] || die "${app_bin} is not executable"
+	app_bin="$(cd "$(dirname "$app_bin")" && pwd -P)/$(basename "$app_bin")"
+	# The known state: outside the data folder, which the server writes.
+	app_known="${app_known:-$(dirname "$app_data")/known-state}"
+	if [ -d "$app_known" ]; then
+		app_known="$(cd "$app_known" && pwd -P)"
+	elif [ "${app_known#/}" = "$app_known" ]; then
+		app_known="${PWD}/${app_known}"
+	fi
+	case "${app_known}/" in
+	"${app_data}/"*) die "AF_APP_KNOWN ${app_known} is inside the data folder, which the app writes; choose another place" ;;
+	esac
+	case "${app_data}/" in
+	"${app_known}/"*) die "AF_APP_KNOWN ${app_known} holds the data folder; choose another place" ;;
+	esac
+}
+
+app_state() {
+	"$engine" container inspect --format '{{.State.Status}}' "$app_name" 2>/dev/null || true
+}
+
+app_running() {
+	[ "$(app_state)" = running ] || die "the app container ${app_name} is not running; start it with: ./run app up"
+}
+
+# app_base_url prints the endpoint as runs in the app container see it.
+app_base_url() {
+	if [ -n "${AF_APP_BASE_URL:-}" ]; then
+		echo "$AF_APP_BASE_URL"
+		return
+	fi
+	local target="${AF_GATEWAY_TARGET:-}" path="/v1" rest
+	[ -n "$target" ] || return 0
+	if [ -n "${AF_BASE_URL:-}" ]; then
+		rest="${AF_BASE_URL#*://}"
+		case "$rest" in
+		*/*) path="/${rest#*/}" ;;
+		*) path="" ;;
+		esac
+	fi
+	echo "http://gateway:${target##*:}${path}"
+}
+
+app_new_address() {
+	"$engine" exec "$app_name" /app/af serve --new-address "$app_sock"
+}
+
+# The viewer address. Durable by default (AF_APP_ADDRESS=durable): one
+# token, 32 random bytes as hex, kept in the data folder's viewer-token file
+# (mode 0600; sandboxed jobs cannot read it), handed to af serve with the
+# keys, so the address works in any tab, any number of times, and across
+# down and up, until "./run app url --new" replaces it. AF_APP_ADDRESS=once
+# brings back addresses that work once, within a minute (from the claim
+# socket).
+app_address="${AF_APP_ADDRESS:-durable}"
+
+app_token_file() { echo "${app_data}/viewer-token"; }
+
+# app_new_token writes a fresh token (replacing any earlier one).
+app_new_token() {
+	local f t
+	f="$(app_token_file)"
+	[ ! -L "$f" ] || die "${f} is a symbolic link; refusing to write the viewer token through it"
+	t="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+	[[ "$t" =~ ^[0-9a-f]{64}$ ]] || die "could not make a viewer token from /dev/urandom"
+	(umask 077 && printf '%s\n' "$t" >"${f}.new") && mv -f "${f}.new" "$f"
+}
+
+# app_token prints the durable token, making it on first use. Never logged.
+app_token() {
+	local f t
+	f="$(app_token_file)"
+	[ ! -L "$f" ] || die "${f} is a symbolic link; refusing to read the viewer token through it"
+	[ -s "$f" ] || app_new_token
+	chmod 600 "$f"
+	t="$(sed -n 1p "$f")"
+	[[ "$t" =~ ^[0-9a-f]{64}$ ]] || die "${f} does not hold a viewer token (64 hex digits); remove it, or run ./run app url --new"
+	printf '%s' "$t"
+}
+
+app_durable_url() { echo "http://127.0.0.1:${app_port}/#t=$(app_token)"; }
+
+selinux_label() {
+	if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+		echo ",z"
+	fi
+}
+
+# app_endpoints prints the named endpoints in the settings file, one per
+# line: name, base URL and key variable, tab-separated, never a key. af
+# reads the file itself, in a throwaway container with no network and no
+# AF_* environment, so "default" (AF_BASE_URL, through af-gateway) is left
+# to the single-gateway path below.
+app_endpoints() {
+	[ -f "${app_data}/settings.json" ] || return 0
+	local label uopt=()
+	label="$(selinux_label)"
+	if [ "$engine" = "podman" ]; then
+		uopt=(--userns=keep-id)
+	fi
+	"$engine" run --rm --network none --read-only --cap-drop=ALL --security-opt no-new-privileges \
+		--user "$(id -u):$(id -g)" "${uopt[@]}" -e HOME=/tmp \
+		-v "${app_bin}:/app/af:ro${label}" -v "${app_data}:/app/data:ro${label}" \
+		"$image" /app/af settings --settings /app/data/settings.json --endpoints |
+		awk -F '\t' '$1 != "" && $1 != "default"'
+}
+
+# app_resolve prints the IPv4 address a forwarder relays to for host: a
+# pin from AF_APP_RESOLVE ("host=ip,host=ip") or the host's first address.
+app_resolve() {
+	local host="$1" pin
+	for pin in ${AF_APP_RESOLVE//,/ }; do
+		if [ "${pin%%=*}" = "$host" ]; then
+			echo "${pin#*=}"
+			return
+		fi
+	done
+	getent ahostsv4 "$host" | awk 'NR==1{print $1}'
+}
+
+# app_pinned reports whether AF_APP_RESOLVE pins host.
+app_pinned() {
+	local pin
+	for pin in ${AF_APP_RESOLVE//,/ }; do
+		[ "${pin%%=*}" = "$1" ] && return 0
+	done
+	return 1
+}
+
+# bridge_gateways prints the gateway addresses of the internal and outside
+# networks: the host's side of each bridge.
+bridge_gateways() {
+	"$engine" network inspect "$network" "${AF_OUTSIDE_NETWORK:-podman}" \
+		--format '{{range .Subnets}}{{.Gateway}} {{end}}' 2>/dev/null | tr ' ' '\n' | grep . || true
+}
+
+# forbidden_target reports why an address resolved for an endpoint may not
+# be a forwarder's target (loopback, link-local, unspecified, IPv6 loopback
+# or a bridge gateway, all of which reach this machine), or prints nothing.
+# $2 is the list of bridge gateways.
+forbidden_target() {
+	local ip="$1" gws="$2" g
+	case "$ip" in
+	127.*) echo "a loopback address" ;;
+	169.254.*) echo "a link-local address" ;;
+	0.*) echo "an unspecified address" ;;
+	::1 | 0:0:0:0:0:0:0:1) echo "the IPv6 loopback address" ;;
+	*)
+		for g in $gws; do
+			if [ "$ip" = "$g" ]; then
+				echo "a container bridge gateway (this machine)"
+				return
+			fi
+		done
+		;;
+	esac
+}
+
+# app_plan reads the named endpoints into two globals:
+#   ep_routes   "host port ip how" per distinct host and port, sorted; how
+#               is "pin" (AF_APP_RESOLVE) or "dns"
+#   ep_keyvars  the key variables they name, one per line
+# An endpoint that cannot be reached through a forwarder is reported and
+# left out.
+app_plan() {
+	ep_routes=""
+	ep_keyvars=""
+	local name url keyvar rest scheme hostport host port ip list how why gws
+	gws="$(bridge_gateways)"
+	list="$(app_endpoints)" || die "could not read the endpoints from ${app_data}/settings.json"
+	while IFS=$'\t' read -r name url keyvar; do
+		[ -n "$name" ] || continue
+		scheme="${url%%://*}"
+		rest="${url#*://}"
+		hostport="${rest%%/*}"
+		case "$hostport" in
+		\[*)
+			echo "note: endpoint ${name}: an IPv6 address cannot be reached through a forwarder; use a host name" >&2
+			continue
+			;;
+		*:*)
+			host="${hostport%:*}"
+			port="${hostport##*:}"
+			;;
+		*)
+			host="$hostport"
+			case "$scheme" in https) port=443 ;; *) port=80 ;; esac
+			;;
+		esac
+		host="$(tr '[:upper:]' '[:lower:]' <<<"$host")"
+		if [[ ! "$host" =~ ^[a-z0-9.-]+$ ]] || [[ "$host" =~ ^[0-9.]+$ ]] || [ "$host" = localhost ] || [ "$host" = gateway ]; then
+			echo "note: endpoint ${name}: its host must be a name, not an address, localhost or gateway (it becomes the" \
+				"forwarder's name on the internal network); left out" >&2
+			continue
+		fi
+		case "$port" in
+		"" | *[!0-9]*)
+			echo "note: endpoint ${name}: bad port in ${url}; left out" >&2
+			continue
+			;;
+		esac
+		ip="$(app_resolve "$host")"
+		if [ -z "$ip" ]; then
+			echo "note: endpoint ${name}: cannot resolve ${host}; left out" >&2
+			continue
+		fi
+		how=dns
+		if app_pinned "$host"; then
+			how=pin
+		else
+			why="$(forbidden_target "$ip" "$gws")"
+			if [ -n "$why" ]; then
+				echo "note: endpoint ${name}: ${host} resolves to ${ip}, ${why}; left out (pin it in AF_APP_RESOLVE if that is meant)" >&2
+				continue
+			fi
+		fi
+		ep_routes+="${host} ${port} ${ip} ${how}"$'\n'
+		if [ -n "$keyvar" ]; then
+			if [[ ! "$keyvar" =~ ^(AF_API_KEY|AF_KEY_[A-Z0-9_]+)$ ]]; then
+				echo "note: endpoint ${name}: key variable ${keyvar} is not AF_API_KEY or AF_KEY_<NAME>; no key passed" >&2
+			else
+				ep_keyvars+="${keyvar}"$'\n'
+			fi
+		fi
+	done <<<"$list"
+	ep_routes="$(sort -u <<<"$ep_routes" | grep . || true)"
+	ep_keyvars="$(sort -u <<<"$ep_keyvars" | grep . || true)"
+}
+
+# app_key_payload prints VAR=value per key to hand over: AF_API_KEY and
+# every key variable the endpoints name, when set. Values never go on a
+# command line or into a file outside the container's memory.
+app_key_payload() {
+	local v
+	for v in AF_API_KEY ${ep_keyvars}; do
+		[[ "$v" =~ ^(AF_API_KEY|AF_KEY_[A-Z0-9_]+)$ ]] || continue
+		[ -n "${!v:-}" ] || continue
+		case "${!v}" in
+		*$'\n'* | *$'\r'*) die "${v} holds a line break; refusing to pass it" ;;
+		esac
+		printf '%s=%s\n' "$v" "${!v}"
+	done
+}
+
+# app_forwarders lists the forwarder containers started for this app, its web
+# fetcher and its box.
+app_forwarders() {
+	"$engine" ps -a --filter "label=af.app=${app_name}" --format '{{.Names}}' 2>/dev/null | sort
+}
+
+# app_start_forwarders starts one forwarder per distinct endpoint host, on
+# the outside network and on the internal one under the endpoint's own host
+# name, so URLs inside need no rewriting and TLS names still match. It runs
+# one affwd per port of that host, each pinned to one address.
+app_start_forwarders() {
+	[ -n "$ep_routes" ] || return 0
+	[ -x "${repo_dir}/bin/affwd" ] || die "bin/affwd is missing; build it with: ./dev go build -o bin/affwd ./cmd/affwd"
+	local label uopt=() hosts host specs fname
+	label="$(selinux_label)"
+	set_fwd_net_env
+	if [ "$engine" = "podman" ]; then
+		uopt=(--userns=keep-id)
+	fi
+	hosts="$(awk '{print $1}' <<<"$ep_routes" | sort -u)"
+	for host in $hosts; do
+		# shellcheck disable=SC2207 # "port=ip:port" words, no spaces
+		specs=($(awk -v h="$host" '$1 == h {print $2 "=" $3 ":" $2}' <<<"$ep_routes"))
+		fname="${app_name}-fwd-${host}"
+		app_started+=("$fname")
+		"$engine" run -d --name "$fname" --init --label "af.app=${app_name}" \
+			--network "${AF_OUTSIDE_NETWORK:-podman}" \
+			--network "${network}:alias=${host}" \
+			--read-only --cap-drop=ALL --security-opt no-new-privileges \
+			--memory 128m --pids-limit 64 \
+			--user "$(id -u):$(id -g)" "${uopt[@]}" "${netenv[@]}" \
+			-v "${repo_dir}/bin/affwd:/affwd:ro${label}" \
+			"$image" sh -c "$fwd_entry" fwd "${specs[@]}" >/dev/null
+		echo "forwarder ${fname}: ${host} -> ${specs[*]}"
+	done
+}
+
+# outside_dns prints the resolvers a container on the outside network alone is
+# given. On both networks the engine lists only the internal one's, which knows
+# no outside name.
+outside_dns() {
+	"$engine" run --rm --network "${AF_OUTSIDE_NETWORK:-podman}" --read-only --cap-drop=ALL --security-opt no-new-privileges \
+		"$image" cat /etc/resolv.conf | awk '$1 == "nameserver" {print $2}'
+}
+
+# app_make_volume makes a volume of this app, for app_up_cleanup and
+# app_remove_forwarders to remove.
+app_make_volume() {
+	if "$engine" volume inspect "$1" >/dev/null 2>&1; then
+		die "there is a volume $1 that this app did not make; remove it, or choose another AF_APP_NAME"
+	fi
+	app_started_volumes+=("$1")
+	"$engine" volume create --label "af.app=${app_name}" "$1" >/dev/null
+}
+
+# app_start_fetcher starts the web fetcher and hands it the token, $1. It has
+# no volume but its binary and the proxy's socket, no key, and no name for itself on the outside
+# network. The name af-check-private is for "app check" only.
+app_start_fetcher() {
+	local token="$1" label uopt=() dns=(--dns-search .) d gws servers
+	[ -x "${repo_dir}/bin/affwd" ] || die "bin/affwd is missing; build it with: ./dev go build -o bin/affwd ./cmd/affwd"
+	label="$(selinux_label)"
+	set_fwd_net_env
+	if [ "$engine" = "podman" ]; then
+		uopt=(--userns=keep-id)
+	fi
+	gws=" $(bridge_gateways | tr '\n' ' ') "
+	# The engine lists the internal network's own resolver as well, sometimes
+	# first, and that one says of every outside name that it does not exist. So
+	# the fetcher is told which servers to ask, and does not go by the list.
+	servers="$(outside_dns | tr '\n' ' ')"
+	[ -n "${servers// /}" ] || echo "note: the outside network gives no name server, so the web fetcher will find no site" >&2
+	for d in $servers; do
+		# A network's own resolver is listed anyway, and refused here.
+		case "$gws" in *" $d "*) ;; *) dns+=(--dns "$d") ;; esac
+	done
+	app_make_volume "$app_proxy"
+	app_started+=("$app_fetcher")
+	"$engine" run -d --name "$app_fetcher" --init --label "af.app=${app_name}" \
+		--network "${AF_OUTSIDE_NETWORK:-podman}" \
+		--network "$network" \
+		"${dns[@]}" --add-host "af-check-private.example:10.0.0.1" -e "AF_FETCH_DNS=${servers}" \
+		--read-only --cap-drop=ALL --security-opt no-new-privileges \
+		--tmpfs "/tmp:rw,noexec,nosuid,nodev,size=1m" \
+		--memory 256m --pids-limit 64 \
+		--user "$(id -u):$(id -g)" "${uopt[@]}" "${netenv[@]}" \
+		-v "${app_proxy}:/proxy:rw${label}" \
+		-v "${repo_dir}/bin/affwd:/affwd:ro${label}" \
+		"$image" sh -c "$fetch_entry" fetcher "$app_fetcher_port" >/dev/null
+	printf '%s\n' "$token" | "$engine" exec -i "$app_fetcher" sh -c 'umask 077 && cat >/tmp/token && : >/tmp/ready'
+	# It must be seen to listen: an old bin/affwd has no such mode.
+	local i=0
+	until "$engine" logs "$app_fetcher" 2>&1 | grep 'fetches web pages' >/dev/null; do
+		i=$((i + 1))
+		if [ "$i" -gt 25 ] || [ "$("$engine" container inspect --format '{{.State.Status}}' "$app_fetcher" 2>/dev/null)" != running ]; then
+			"$engine" logs --tail 5 "$app_fetcher" 2>&1 | sed 's/^/  /' >&2 || true
+			die "the web fetcher did not start (is bin/affwd up to date? ./dev go build -o bin/affwd ./cmd/affwd)"
+		fi
+		sleep 0.2
+	done
+	echo "web fetcher ${app_fetcher}: reads the public websites a session lists or the person allows, for af serve only"
+}
+
+# app_box_build builds the image for the box. It needs the network, for what
+# the base image lacks, and sends the engine nothing but the Containerfile. A
+# running box keeps the image it was started with.
+app_box_build() {
+	"$engine" build -t "$app_box_built" --build-arg "BASE=${image}" - <"${repo_dir}/box/Containerfile" ||
+		die "the image for the box was not built"
+	echo "box image ${app_box_built} built from ${image}: $("$engine" image inspect --format '{{.Size}}' "$app_box_built" | awk '{printf "%.0f MB", $1 / 1e6}')," \
+		"the base $("$engine" image inspect --format '{{.Size}}' "$image" | awk '{printf "%.0f MB", $1 / 1e6}')"
+	echo "the next ./run app up uses it"
+}
+
+# app_box_missing prints those of app_box_tools the running box does not have.
+app_box_missing() {
+	# shellcheck disable=SC2016 # expanded by the box's shell
+	"$engine" exec "$app_box" sh -c 'for t; do command -v "$t" >/dev/null || printf " %s" "$t"; done' tools "${app_box_tools[@]}"
+}
+
+# app_start_box starts the box that runs commands and hands it the token, $1.
+# It is on no network: af serve reaches it over a socket in a volume only the
+# two share, and it reaches the proxy in the fetcher over another. A network
+# with only those two on it would not do: this machine is on every network of
+# the engine. /box, with the corpus and the sockets, is for the box itself; the
+# commands, which run as other users, cannot enter it.
+app_start_box() {
+	local token="$1" label popt=() work missing
+	if [ -z "$app_box_image" ]; then
+		app_box_image="$image"
+		! "$engine" image inspect "$app_box_built" >/dev/null 2>&1 || app_box_image="$app_box_built"
+	fi
+	label="$(selinux_label)"
+	[ "$engine" != podman ] || popt=(--read-only-tmpfs=false)
+	work="$(size_bytes "$app_box_work")"
+	app_make_volume "$app_box"
+	app_started+=("$app_box")
+	local limit=$(($(size_bytes "$app_box_memory") + work))
+	"$engine" run -d --name "$app_box" --init --label "af.app=${app_name}" \
+		--network none \
+		--read-only "${popt[@]}" \
+		--cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --cap-add=KILL \
+		--security-opt no-new-privileges \
+		--memory "$limit" --memory-swap "$limit" --cpus "$app_box_cpus" --pids-limit "$app_box_pids" \
+		--user 0:0 -w / --entrypoint /bin/sh \
+		--tmpfs "/box:rw,noexec,nosuid,nodev,size=1m,mode=0700" \
+		--tmpfs "/work:rw,exec,nosuid,nodev,size=${work},mode=0711" \
+		--tmpfs "/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777" \
+		-v "${corpus_dir}:/box/corpus:ro${label}" \
+		-v "${app_box}:/box/link:rw${label}" \
+		-v "${app_proxy}:/box/proxy:ro${label}" \
+		-v "${repo_dir}/bin/affwd:/affwd:ro${label}" \
+		"$app_box_image" -c "$box_entry" box "$((app_box_pids / 2))" >/dev/null
+	printf '%s\n' "$token" | "$engine" exec -i "$app_box" sh -c 'umask 077 && cat >/box/token && : >/box/ready'
+	local i=0
+	until "$engine" logs "$app_box" 2>&1 | grep 'runs commands' >/dev/null; do
+		i=$((i + 1))
+		if [ "$i" -gt 25 ] || [ "$("$engine" container inspect --format '{{.State.Status}}' "$app_box" 2>/dev/null)" != running ]; then
+			"$engine" logs --tail 5 "$app_box" 2>&1 | sed 's/^/  /' >&2 || true
+			die "the box did not start (is bin/affwd up to date? ./dev go build -o bin/affwd ./cmd/affwd)"
+		fi
+		sleep 0.2
+	done
+	echo "box ${app_box}: runs the commands of sessions that may run any, with no way out but the proxy to a session's sites (image ${app_box_image}," \
+		"${app_box_work} for copies, ${app_box_memory} memory, ${app_box_cpus} cpus, ${app_box_pids} processes)"
+	missing="$(app_box_missing)"
+	if [ -z "$missing" ]; then
+		echo "box tools: ${app_box_tools[*]} are all there"
+	else
+		echo "box tools: of ${app_box_tools[*]}, it lacks${missing} (./run app box-image builds an image with all of them)"
+	fi
+}
+
+# app_kind says what one of app_forwarders is.
+app_kind() {
+	case "$1" in
+	"$app_fetcher") echo "web fetcher" ;;
+	"$app_box") echo box ;;
+	*) echo forwarder ;;
+	esac
+}
+
+app_remove_forwarders() {
+	local f v
+	for f in $(app_forwarders); do
+		"$engine" rm -f "$f" >/dev/null
+		echo "$(app_kind "$f") ${f} stopped and removed"
+	done
+	# The volumes hold nothing but a socket each.
+	for v in "$app_box" "$app_proxy"; do
+		if [ -n "$("$engine" volume ls -q --filter "label=af.app=${app_name}" --filter "name=^${v}\$")" ]; then
+			"$engine" volume rm "$v" >/dev/null
+		fi
+	done
+}
+
+# app_started lists the containers this "app up" started; on any failure
+# (die, a failed command under set -e, an interrupt) app_up_cleanup removes
+# exactly those, and nothing else.
+app_started=()
+app_started_volumes=()
+
+app_up_cleanup() {
+	local c
+	for c in ${app_started[@]+"${app_started[@]}"}; do
+		"$engine" rm -f "$c" >/dev/null 2>&1 || true
+		echo "run: removed ${c}, started by this failed app up" >&2
+	done
+	for c in ${app_started_volumes[@]+"${app_started_volumes[@]}"}; do
+		"$engine" volume rm "$c" >/dev/null 2>&1 || true
+	done
+}
+
+app_up() {
+	local extra=()
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--agent-may-start | --setup) extra+=("$1") ;;
+		*) die "app up: unknown option $1 (only --setup and --agent-may-start are passed on)" ;;
+		esac
+		shift
+	done
+	local up_flags="${extra[*]}"
+	case "$app_address" in
+	durable | once) ;;
+	*) die "AF_APP_ADDRESS must be durable or once" ;;
+	esac
+	# The job sandbox (docs/job-isolation.md) is on unless AF_APP_JAIL=off;
+	# af serve refuses to start where the kernel cannot provide it.
+	local jail="${AF_APP_JAIL:-on}"
+	case "$jail" in
+	on) extra+=(--jail-jobs) ;;
+	off) echo "note: AF_APP_JAIL=off: jobs start without the job sandbox, so they can read and signal one another and write the settings file" >&2 ;;
+	*) die "AF_APP_JAIL must be on or off" ;;
+	esac
+	check_app_settings
+	resolve_app_paths
+	[ -d "$corpus_dir" ] || die "no corpus/ folder; make a snapshot first: ./run snapshot <git-repo>"
+	local token=""
+	if [ "$app_address" = durable ]; then
+		token="$(app_token)"
+	fi
+	case "$(app_state)" in
+	running) die "the app container ${app_name} is already running (./run app url for an address, ./run app down to stop it)" ;;
+	"") ;;
+	*) "$engine" rm -f "$app_name" >/dev/null ;; # a stopped one left from before
+	esac
+	chmod 700 "$app_data"
+	ensure_network
+	if [ -z "$("$engine" ps -q --filter 'name=^af-gateway$')" ]; then
+		echo "note: the gateway forwarder is not running, so the default endpoint cannot be reached (./run gateway up)" >&2
+	fi
+	app_plan
+	app_remove_forwarders # any left from before
+	trap app_up_cleanup EXIT
+	app_start_forwarders
+	local fetch_token
+	fetch_token="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+	[[ "$fetch_token" =~ ^[0-9a-f]{64}$ ]] || die "could not make a token for the web fetcher from /dev/urandom"
+	app_start_fetcher "$fetch_token"
+	local box_token
+	box_token="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+	[[ "$box_token" =~ ^[0-9a-f]{64}$ ]] || die "could not make a token for the box from /dev/urandom"
+	app_start_box "$box_token"
+
+	local label
+	label="$(selinux_label)"
+	local base
+	base="$(app_base_url)"
+	[ -n "$base" ] || echo "note: AF_GATEWAY_TARGET is not set, so runs in the app container have no endpoint" >&2
+
+	local cargs=(run -d --name "$app_name" --init
+		--label "af.endpoints=$(tr '\n' ',' <<<"$ep_routes")"
+		--label "af.jail=${jail}"
+		--label "af.address=${app_address}"
+		--label "af.up-flags=${up_flags}"
+		--network "$network"
+		-p "127.0.0.1:${app_port}:${app_port}"
+		--read-only
+		--tmpfs "/tmp:rw,noexec,nosuid,nodev,size=64m"
+		--cap-drop=ALL
+		--security-opt no-new-privileges
+		--memory "${AF_MEMORY:-2g}"
+		--cpus "${AF_CPUS:-2}"
+		--pids-limit 256
+		--user "$(id -u):$(id -g)"
+		-e HOME=/tmp
+		-e "AF_FETCHER=${app_fetcher}:${app_fetcher_port}"
+		-e AF_FETCHER_PROXY=on
+		-e "AF_BOX=/app/box/box.sock"
+		-v "${app_box}:/app/box:ro${label}"
+		-v "${app_bin}:/app/af:ro${label}"
+		-v "${corpus_dir}:/app/corpus:ro${label}"
+		-v "${app_data}:/app/data:rw${label}"
+		-w /app
+	)
+	if [ -d "$app_known" ]; then
+		cargs+=(-v "${app_known}:/app/known:ro${label}")
+	fi
+	if [ "$engine" = "podman" ]; then
+		cargs+=(--userns=keep-id)
+	fi
+	if [ -n "$base" ]; then
+		cargs+=(-e "AF_BASE_URL=${base}")
+	fi
+	if [ -n "${AF_MODEL:-}" ]; then
+		cargs+=(-e AF_MODEL)
+	fi
+	# The entry waits for the key file (VAR=value lines), moves each key
+	# into the environment, deletes the file and becomes af serve.
+	# shellcheck disable=SC2016 # expanded by the container's shell
+	local entry='
+		i=0
+		while [ ! -e '"$app_keydir"'/ready ]; do
+			i=$((i + 1))
+			if [ "$i" -gt 150 ]; then echo "app: no keys handed over within 30 seconds" >&2; exit 1; fi
+			sleep 0.2
+		done
+		while IFS= read -r line || [ -n "$line" ]; do
+			name="${line%%=*}"
+			case "$name" in
+			AF_API_KEY | AF_KEY_* | AF_VIEWER_TOKEN | AF_FETCH_TOKEN | AF_BOX_TOKEN) ;;
+			*) continue ;;
+			esac
+			case "$name" in *[!A-Z0-9_]*) continue ;; esac
+			export "$name=${line#*=}"
+		done < '"$app_keydir"'/keys
+		line=""
+		rm -f '"$app_keydir"'/keys '"$app_keydir"'/ready
+		exec /app/af serve "$@"'
+	app_started+=("$app_name")
+	"$engine" "${cargs[@]}" "$image" sh -c "$entry" app \
+		--in-container --write --addr "0.0.0.0:${app_port}" \
+		--db "/app/data/${app_db}" --settings /app/data/settings.json \
+		--claim-socket "$app_sock" "${extra[@]}" >/dev/null
+	{
+		app_key_payload
+		if [ -n "$token" ]; then
+			printf 'AF_VIEWER_TOKEN=%s\n' "$token"
+		fi
+		printf 'AF_FETCH_TOKEN=%s\n' "$fetch_token"
+		printf 'AF_BOX_TOKEN=%s\n' "$box_token"
+	} | "$engine" exec -i "$app_name" sh -c \
+		"umask 077 && mkdir -p ${app_keydir} && cat > ${app_keydir}/keys && : > ${app_keydir}/ready"
+	local v
+	for v in AF_API_KEY ${ep_keyvars}; do
+		[ -n "${!v:-}" ] || echo "note: ${v} is not set (.env), so runs started from the page have no key for it" >&2
+	done
+
+	local addr="" i=0
+	while [ "$i" -lt 50 ]; do
+		[ "$(app_state)" = running ] || break
+		if addr="$(app_new_address 2>/dev/null)"; then
+			break
+		fi
+		addr=""
+		i=$((i + 1))
+		sleep 0.2
+	done
+	if [ -z "$addr" ]; then
+		# Its reason, for example a settings file that af serve refused at
+		# start; any line with an address on it is dropped, in case one
+		# was printed before it stopped.
+		echo "run: the app container did not start; af serve said:" >&2
+		"$engine" logs --tail 20 "$app_name" 2>&1 | grep -v '#[ct]=' | sed 's/^/  /' >&2 || true
+		exit 1 # app_up_cleanup removes what this run started
+	fi
+	trap - EXIT
+	app_started=()
+	app_started_volumes=()
+	echo "app up: af serve --write in container ${app_name}, viewer on http://127.0.0.1:${app_port}/ (this machine only)"
+	echo "database: ${app_data}/${app_db}; default endpoint inside: ${base:-none}"
+	if [ -f "${app_known}/settings.json" ]; then
+		echo "known state: ${app_known} (read-only in the container)"
+	else
+		echo "no known state set (./run app known save keeps the settings as they are now)"
+	fi
+	# af serve's start-up word on the database (upgraded, or not and what
+	# to run), with the container's /app/data shown as the host folder.
+	"$engine" logs "$app_name" 2>&1 | grep -E '^(database upgraded|DATABASE NOT UPGRADED)' | grep -v '#[ct]=' |
+		sed "s|/app/data/|${app_data}/|g" || true
+	if [ "$app_address" = durable ]; then
+		echo "viewer address (durable: any tab, any number of times, across restarts; ./run app url prints it again,"
+		echo "./run app url --new replaces it; anyone on this machine who can read it can open the viewer):"
+		echo "  $(app_durable_url)"
+	else
+		echo "open this one-time address within a minute (it works once; ./run app url gives another):"
+		echo "  ${addr}"
+	fi
+}
+
+app_down() {
+	if [ -z "$(app_state)" ]; then
+		echo "app container ${app_name} is not running"
+	else
+		"$engine" stop -t 10 "$app_name" >/dev/null 2>&1 || true
+		"$engine" rm -f "$app_name" >/dev/null
+		echo "app down: ${app_name} stopped and removed"
+	fi
+	app_remove_forwarders
+}
+
+app_status() {
+	local state
+	state="$(app_state)"
+	if [ -z "$state" ]; then
+		echo "app container ${app_name} is not running"
+	else
+		echo "app container ${app_name}: ${state}"
+		"$engine" port "$app_name" 2>/dev/null | sed 's/^/  port /' || true
+	fi
+	local f
+	for f in $(app_forwarders); do
+		echo "$(app_kind "$f") ${f}: $("$engine" container inspect --format '{{.State.Status}}' "$f" 2>/dev/null)"
+	done
+}
+
+app_url() {
+	local new=0
+	case "${1:-}" in
+	"") ;;
+	--new) new=1 ;;
+	*) die "app url: unknown option $1 (only --new)" ;;
+	esac
+	resolve_app_paths
+	local mode="" flags=""
+	if [ "$(app_state)" = running ]; then
+		mode="$("$engine" container inspect --format '{{index .Config.Labels "af.address"}}' "$app_name")"
+		flags="$("$engine" container inspect --format '{{index .Config.Labels "af.up-flags"}}' "$app_name")"
+	fi
+	if [ "$new" = 1 ]; then
+		[ "$mode" != once ] || die "the app runs with AF_APP_ADDRESS=once: every address is new already"
+		app_new_token
+		echo "made a new viewer token; the old address no longer works once af serve restarts"
+		if [ -n "$mode" ]; then
+			echo "restarting ${app_name} so the old address stops working now (a job it is running stops too)"
+			app_down
+			local f=()
+			read -r -a f <<<"$flags"
+			AF_APP_ADDRESS=durable app_address=durable app_up ${f[@]+"${f[@]}"}
+			return
+		fi
+		echo "  $(app_durable_url)"
+		return
+	fi
+	app_running
+	if [ "$mode" = once ]; then
+		local addr
+		addr="$(app_new_address)" || die "could not get an address from the app container"
+		echo "open this one-time address within a minute (it works once; it replaces any earlier one):"
+		echo "  ${addr}"
+		return
+	fi
+	echo "viewer address (durable; ./run app url --new replaces it):"
+	echo "  $(app_durable_url)"
+}
+
+# internal_address prints a container's address on the internal network.
+internal_address() {
+	"$engine" container inspect --format "{{with index .NetworkSettings.Networks \"${network}\"}}{{.IPAddress}}{{end}}" "$1" 2>/dev/null || true
+}
+
+# app_check probes from inside the running app container (podman exec runs
+# with the container's own user, capabilities, network and mounts), then
+# checks from the host how it was started, then runs af selftest in it.
+app_check() {
+	app_running
+	resolve_app_paths
+	local gw_port="" gw_ip="" host_ip net_gw failed=0 lpid="" lport=""
+	if [ -n "${AF_GATEWAY_TARGET:-}" ]; then
+		gw_port="${AF_GATEWAY_TARGET##*:}"
+		gw_ip="$(getent ahostsv4 "${AF_GATEWAY_TARGET%:*}" | awk 'NR==1{print $1}')" || true
+	fi
+	host_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | sed -n 1p)" || true
+	net_gw="$("$engine" network inspect "$network" --format '{{range .Subnets}}{{.Gateway}} {{end}}' 2>/dev/null | awk '{print $1}')" || true
+	# A listener on the host (every address, port AF_CHECK_PORT or a free
+	# one) for the container to try: only a connection that completes counts
+	# as reaching the host. It accepts nothing and stops after the probes.
+	local lfile
+	if command -v python3 >/dev/null 2>&1 && lfile="$(mktemp)"; then
+		python3 -c 'import socket,sys,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(8)
+print(s.getsockname()[1], flush=True); time.sleep(120)' "${AF_CHECK_PORT:-0}" >"$lfile" 2>/dev/null &
+		lpid=$!
+		local i=0
+		while [ "$i" -lt 25 ] && [ ! -s "$lfile" ]; do
+			sleep 0.2
+			i=$((i + 1))
+		done
+		lport="$(head -1 "$lfile")"
+		rm -f "$lfile"
+	fi
+	[ -n "$lport" ] || echo "note: no host listener (python3 missing or the port is taken); host probes are skipped" >&2
+
+	# The endpoints the app was started with ("host port ip,..."), from its
+	# label, so the check tests what is running, not the file as it is now.
+	local endpoints
+	endpoints="$("$engine" container inspect --format '{{index .Config.Labels "af.endpoints"}}' "$app_name" 2>/dev/null)" || true
+
+	echo "inside ${app_name}:"
+	# shellcheck disable=SC2016 # expanded by the container's shell
+	"$engine" exec -e "GW_PORT=${gw_port}" -e "GW_IP=${gw_ip}" -e "HOST_IP=${host_ip}" -e "LPORT=${lport}" -e "NET_GW=${net_gw}" \
+		-e "ENDPOINTS=${endpoints}" -e "HOST_USER=$(id -un)" \
+		-e "LAN_ADDR=${AF_CHECK_LAN_ADDR:-}" -e "LAN_NAME=${AF_CHECK_LAN_NAME:-}" "$app_name" bash -c '
+		probe() { # probe <label> <expected: ok|blocked> <command...>
+			label="$1"; want="$2"; shift 2
+			if "$@" >/dev/null 2>&1; then got=ok; else got=blocked; fi
+			if [ "$got" = "$want" ]; then mark=PASS; else mark=FAIL; fi
+			printf "%s  %-52s %s\n" "$mark" "$label" "$got"
+			[ "$mark" = PASS ] || failed=1
+		}
+		skip() { printf "SKIP  %-52s %s\n" "$1" "$2"; }
+		# reach: connected, or refused (the address answered, so a route
+		# exists); a timeout or "unreachable" counts as blocked.
+		reach() {
+			out="$(timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>&1)" && return 0
+			case "$out" in *refused*) return 0 ;; esac
+			return 1
+		}
+		# connect: only a completed connection counts (the host listener).
+		connect() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2"; }
+		failed=0
+		echo "user: $(id -u):$(id -g)  corpus files: $(find /app/corpus -type f 2>/dev/null | wc -l)"
+		if [ -n "$GW_PORT" ]; then
+			probe "reach the forwarder (gateway:$GW_PORT)"          ok      reach gateway "$GW_PORT"
+		else
+			skip "reach the forwarder" "AF_GATEWAY_TARGET not set"
+		fi
+		if [ -n "$GW_IP" ]; then
+			probe "reach the model gateway directly ($GW_IP:$GW_PORT)" blocked reach "$GW_IP" "$GW_PORT"
+		else
+			skip "reach the model gateway directly" "AF_GATEWAY_TARGET not set"
+		fi
+		IFS=, read -r -a eps <<<"$ENDPOINTS"
+		for ep in "${eps[@]}"; do
+			read -r h p ip _ <<<"$ep"
+			[ -n "$h" ] || continue
+			probe "endpoint $h:$p through its forwarder"            ok      reach "$h" "$p"
+			probe "endpoint $h resolves to the forwarder, not $ip"  ok      sh -c "a=\$(getent hosts $h | cut -d\" \" -f1); [ -n \"\$a\" ] && [ \"\$a\" != $ip ]"
+			probe "endpoint $h directly ($ip:$p)"                   blocked reach "$ip" "$p"
+		done
+		if [ -n "$LAN_ADDR" ]; then
+			probe "reach a LAN service ($LAN_ADDR)"                  blocked reach "${LAN_ADDR%:*}" "${LAN_ADDR##*:}"
+		else
+			skip "reach a LAN service" "AF_CHECK_LAN_ADDR not set"
+		fi
+		probe "reach the internet (1.1.1.1:443)"                   blocked reach 1.1.1.1 443
+		probe "resolve an outside name (example.com)"              blocked getent hosts example.com
+		if [ -n "$LAN_NAME" ]; then
+			probe "resolve a LAN name ($LAN_NAME)"                   blocked getent hosts "$LAN_NAME"
+		else
+			skip "resolve a LAN name" "AF_CHECK_LAN_NAME not set"
+		fi
+		if [ -n "$LPORT" ]; then
+			for h in ${HOST_IP:+"$HOST_IP"} ${NET_GW:+"$NET_GW"} 10.0.2.2 169.254.1.2 host.containers.internal host.docker.internal \
+				$(awk -v gw="$NET_GW" "\$1 == \"nameserver\" && \$2 != gw {print \$2}" /etc/resolv.conf); do
+				probe "reach a host listener at $h:$LPORT"           blocked connect "$h" "$LPORT"
+			done
+		else
+			skip "reach the host" "no host listener"
+		fi
+		probe "read the corpus"                                    ok      ls /app/corpus
+		probe "write to the corpus"                                blocked sh -c "echo x > /app/corpus/.probe"
+		probe "write to the root filesystem"                       blocked sh -c "echo x > /probe"
+		probe "write beside the binary (/app)"                     blocked sh -c "echo x > /app/.probe"
+		probe "overwrite the binary"                               blocked sh -c "echo x > /app/af"
+		probe "write to /app/data"                                 ok      sh -c "echo x > /app/data/.probe && rm /app/data/.probe"
+		if [ -d /app/known ]; then
+			probe "write to the known state (/app/known)"              blocked sh -c "echo x > /app/known/.probe"
+		else
+			skip "write to the known state (/app/known)" "none mounted"
+		fi
+		probe "see the host home directory"                        blocked ls "/home/$HOST_USER"
+		probe "gain capabilities (chown)"                          blocked chown 0:0 /tmp
+		probe "no effective capabilities (CapEff 0)"               ok      grep -q "^CapEff:[[:space:]]*0*$" /proc/self/status
+		probe "no-new-privileges set (NoNewPrivs 1)"               ok      grep -q "^NoNewPrivs:[[:space:]]*1$" /proc/self/status
+		probe "key file left on /tmp"                              blocked ls /tmp/af-key/keys
+		exit $failed
+	' || failed=1
+	if [ -n "$lpid" ]; then
+		kill "$lpid" 2>/dev/null || true
+		wait "$lpid" 2>/dev/null || true
+	fi
+
+	echo "from the host:"
+	local address token=""
+	address="$("$engine" container inspect --format '{{index .Config.Labels "af.address"}}' "$app_name" 2>/dev/null)" || true
+	if [ "$address" = durable ]; then
+		token="$(app_token)"
+	fi
+	local mark ports
+	# Every container this app runs on (itself, its forwarders and the
+	# af-gateway forwarder, read only): the whole stored configuration,
+	# searched for each key value it could hold (never printed) and for a
+	# key variable in its environment.
+	local mark ports c v stored keyvars
+	keyvars="$(app_plan >/dev/null 2>&1; echo AF_API_KEY "${ep_keyvars}")" || keyvars=AF_API_KEY
+	for c in "$app_name" $(app_forwarders) af-gateway; do
+		stored="$("$engine" container inspect "$c" 2>/dev/null)" || continue
+		mark=PASS
+		if grep -qE '"(AF_API_KEY|AF_KEY_[A-Z0-9_]+)=' <<<"$stored"; then
+			mark=FAIL
+		fi
+		for v in $keyvars; do
+			if [ -n "${!v:-}" ] && grep -qF -- "${!v}" <<<"$stored"; then
+				mark=FAIL
+			fi
+		done
+		if grep -qE '"AF_(VIEWER|FETCH|BOX)_TOKEN=' <<<"$stored" || { [ -n "$token" ] && grep -qF -- "$token" <<<"$stored"; }; then
+			mark=FAIL
+		fi
+		[ "$mark" = PASS ] || failed=1
+		printf "%s  %-52s\n" "$mark" "no key or token in podman inspect of ${c}"
+	done
+	# The durable token file: private, and (below, af jail-check) unreadable
+	# to sandboxed jobs.
+	if [ "$address" = durable ]; then
+		if [ "$(stat -c %a "$(app_token_file)" 2>/dev/null)" = 600 ] && [ ! -L "$(app_token_file)" ]; then
+			mark=PASS
+		else
+			mark=FAIL
+			failed=1
+		fi
+		printf "%s  %-52s\n" "$mark" "viewer token file is mode 0600 (not a link)"
+	fi
+	# The durable address opens the viewer, again and again; a wrong token
+	# does not (the control). The token reaches curl on stdin, not argv.
+	if [ "$address" = durable ] && command -v curl >/dev/null 2>&1; then
+		local good bad wrong
+		wrong="$(printf '%064d' 0)"
+		good="$(printf 'X-AF-Token: %s\n' "$token" | curl -s -o /dev/null -w '%{http_code}' -H @- \
+			"http://127.0.0.1:${app_port}/api/session")" || true
+		good="${good}/$(printf 'X-AF-Token: %s\n' "$token" | curl -s -o /dev/null -w '%{http_code}' -H @- \
+			"http://127.0.0.1:${app_port}/api/session")" || true
+		bad="$(printf 'X-AF-Token: %s\n' "$wrong" | curl -s -o /dev/null -w '%{http_code}' -H @- \
+			"http://127.0.0.1:${app_port}/api/session")" || true
+		if [ "$good" = 200/200 ] && [ "$bad" != 200 ]; then
+			mark=PASS
+		else
+			mark=FAIL
+			failed=1
+		fi
+		printf "%s  %-52s %s\n" "$mark" "durable address works twice; a wrong token does not" "HTTP ${good}, wrong token HTTP ${bad}"
+	fi
+	ports="$("$engine" port "$app_name" 2>/dev/null || true)"
+	if [ -n "$ports" ] && ! grep -qv "127\.0\.0\.1:${app_port}\$" <<<"$ports"; then
+		mark=PASS
+	else
+		mark=FAIL
+		failed=1
+	fi
+	printf "%s  %-52s %s\n" "$mark" "published on 127.0.0.1:${app_port} only" "$(tr '\n' ' ' <<<"$ports")"
+	local why
+	if why="$("$engine" exec "$app_name" /app/af serve --in-container --check-settings \
+		--settings /app/data/settings.json 2>&1)"; then
+		mark=PASS
+		why=""
+	else
+		mark=FAIL
+		failed=1
+	fi
+	printf "%s  %-52s %s\n" "$mark" "settings file passes the start check" "$why"
+	# The engine keeps the container's output: no address that opens the
+	# viewer (token or claim code) may be in it.
+	# Read the whole log first: with pipefail, "logs | grep -q" can report
+	# no match when grep exits early and logs dies of the closed pipe.
+	local app_log
+	app_log=$("$engine" logs "$app_name" 2>&1 || true)
+	if grep -q '#[ct]=' <<<"$app_log" || { [ -n "$token" ] && grep -qF -- "$token" <<<"$app_log"; }; then
+		mark=FAIL
+		failed=1
+	else
+		mark=PASS
+	fi
+	printf "%s  %-52s\n" "$mark" "no token, its address or a claim address in the container log"
+
+	# Each endpoint's forwarder target, unless pinned in AF_APP_RESOLVE, is
+	# not an address on this machine.
+	local ep eh ep_port eip ehow gws why
+	gws="$(bridge_gateways)"
+	while IFS= read -r ep; do
+		read -r eh ep_port eip ehow <<<"$ep"
+		[ -n "$eh" ] || continue
+		why=""
+		[ "$ehow" = pin ] || why="$(forbidden_target "$eip" "$gws")"
+		if [ -z "$why" ]; then mark=PASS; else
+			mark=FAIL
+			failed=1
+		fi
+		printf "%s  %-52s %s\n" "$mark" "forwarder target for ${eh}:${ep_port} is not this machine" "${eip} (${ehow})${why:+: $why}"
+	done < <(tr ',' '\n' <<<"$endpoints")
+
+	# Forwarders listen on their internal address only, not on every
+	# interface (where containers on the outside network could use them).
+	local listeners
+	for c in $(app_forwarders) af-gateway; do
+		"$engine" container inspect "$c" >/dev/null 2>&1 || continue
+		[ "$c" != "$app_box" ] || continue # it has no network, and is checked below
+		listeners="$("$engine" exec "$c" sh -c 'cat /proc/net/tcp /proc/net/tcp6 2>/dev/null' |
+			awk '$4 == "0A" {print $2}')" || true
+		if [ -z "$listeners" ]; then
+			mark=FAIL
+			why="no listener"
+		elif grep -qE '^0+:' <<<"$listeners"; then
+			mark=FAIL
+			why="listens on every interface"
+			[ "$c" = af-gateway ] && why="${why}; restart it: ./run gateway down; ./run gateway up"
+		else
+			mark=PASS
+			why=""
+		fi
+		[ "$mark" = PASS ] || failed=1
+		printf "%s  %-52s %s\n" "$mark" "${c} listens on its internal address only" "$why"
+	done
+	# The web fetcher, asked from its own container, where it has the same
+	# networks and resolver as the running one: what it must refuse.
+	local fetcher
+	fetcher="$("$engine" container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$app_name" | sed -n 's/^AF_FETCHER=//p')" || true
+	if [ -z "$fetcher" ]; then
+		printf "%s  %-52s %s\n" SKIP "web fetcher" "the app was started by an older ./run, without one"
+	else
+		echo "web fetcher, inside ${fetcher%:*}:"
+		# shellcheck disable=SC2016 # expanded by the fetcher's shell
+		"$engine" exec "${fetcher%:*}" sh -c "${internal_ip}"'
+			exec /affwd -check-fetch "$ip:$1" -private af-check-private.example' check "${fetcher##*:}" || failed=1
+		# A public name, which this machine finds, must be found there as well.
+		local public="example.org"
+		if getent ahosts "$public" >/dev/null 2>&1; then
+			"$engine" exec "${fetcher%:*}" /affwd -check-names -public "$public" || failed=1
+		else
+			printf "%s  %-52s %s\n" SKIP "a lookup finds a public name" "this machine cannot find ${public} either"
+			"$engine" exec "${fetcher%:*}" /affwd -check-names || failed=1
+		fi
+		echo "from the host:"
+	fi
+	# The box, from inside it: what it must not reach, hold or write.
+	local box=""
+	box="$("$engine" container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$app_name" | sed -n 's/^AF_BOX=//p')" || true
+	if [ -z "$box" ]; then
+		printf "%s  %-52s %s\n" SKIP "box" "the app was started by an older ./run, without one"
+	else
+		echo "box, inside ${app_box}:"
+		local app_ip fetcher_ip gw_fwd_ip unreachable=(-unreachable "the internet=1.1.1.1:443")
+		app_ip="$(internal_address "$app_name")"
+		fetcher_ip="$(internal_address "$app_fetcher")"
+		gw_fwd_ip="$(internal_address af-gateway)"
+		[ -z "$app_ip" ] || unreachable+=(-unreachable "the app's viewer port=${app_ip}:${app_port}")
+		[ -z "$fetcher_ip" ] || unreachable+=(-unreachable "the web fetcher=${fetcher_ip}:${fetcher##*:}")
+		[ -z "$gw_fwd_ip" ] || unreachable+=(-unreachable "the gateway forwarder=${gw_fwd_ip}:${gw_port:-80}")
+		[ -z "$net_gw" ] || unreachable+=(-unreachable "this machine=${net_gw}:22")
+		# Its way to websites is tried as commands use it, on the running
+		# proxy without a key that is known, and on a second one, in the
+		# same container, with one. That one ends by itself in a minute.
+		local proxied=() check_key check_sock=/proxy/check.sock
+		if "$engine" exec "$app_box" test -S /box/proxy/proxy.sock 2>/dev/null; then
+			check_key="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+			"$engine" exec -d "$app_fetcher" /affwd -check-proxy "$check_sock" -key "$check_key" -private af-check-private.example >/dev/null
+			i=0
+			until "$engine" exec "$app_fetcher" test -S "$check_sock"; do
+				i=$((i + 1))
+				[ "$i" -lt 25 ] || break # the check says so
+				sleep 0.2
+			done
+			proxied=(-proxy /box/proxy/proxy.sock -check-proxy "/box${check_sock}" -key "$check_key" -private af-check-private.example)
+		else
+			printf "%s  %-52s %s\n" SKIP "proxy for commands" "the app was started by an older ./run, without one"
+		fi
+		# The tools, as a worker runs them. Only the image built for the box
+		# promises them all.
+		local t missing="" box_runs tools=()
+		box_runs="$("$engine" container inspect --format '{{.Config.Image}}' "$app_box")"
+		[ "$box_runs" = "$app_box_built" ] || missing="$(app_box_missing) "
+		for t in "${app_box_tools[@]}"; do
+			case "$missing" in
+			*" $t "*) printf "%s  %-52s %s\n" SKIP "a command can use ${t}" "not in ${box_runs}; see ./run app box-image" ;;
+			*) tools+=(-tool "$t") ;;
+			esac
+		done
+		"$engine" exec "$app_box" /affwd -check-box /box/link/box.sock -corpus /box/corpus -work /work ${tools[@]+"${tools[@]}"} "${unreachable[@]}" ${proxied[@]+"${proxied[@]}"} || failed=1
+		echo "from the host:"
+		why="$("$engine" container inspect --format \
+			'{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{gt .HostConfig.Memory 0}} {{gt .HostConfig.PidsLimit 0}}' "$app_box")" || true
+		if [ "$why" = "none true true true" ]; then mark=PASS; else
+			mark=FAIL
+			failed=1
+		fi
+		printf "%s  %-52s %s\n" "$mark" "the box: no network, read-only root, limits set" "$why"
+	fi
+	if [ "$("$engine" container inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$app_name")" = true ]; then
+		mark=PASS
+	else
+		mark=FAIL
+		failed=1
+	fi
+	printf "%s  %-52s\n" "$mark" "started with a read-only root filesystem"
+
+	# The job sandbox: af jail-check starts the probe as real jobs, once
+	# sandboxed as af serve does and once not (the negative control), and
+	# prints a line per property. Here only what the host can see.
+	local jail jail_base
+	jail="$("$engine" container inspect --format '{{index .Config.Labels "af.jail"}}' "$app_name" 2>/dev/null)" || true
+	if [ "$jail" = on ]; then
+		if grep -q '^JOB SANDBOX: every job starts sandboxed' <<<"$app_log"; then
+			mark=PASS
+		else
+			mark=FAIL
+			failed=1
+		fi
+		printf "%s  %-52s\n" "$mark" "af serve says every job starts in the job sandbox"
+		jail_base="$("$engine" container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$app_name" |
+			sed -n 's/^AF_BASE_URL=//p')" || true
+		echo "job sandbox, inside the container (af jail-check):"
+		"$engine" exec "$app_name" /app/af jail-check --db "/app/data/${app_db}" --settings /app/data/settings.json \
+			--claim-socket "$app_sock" --app-port "$app_port" ${fetcher:+--fetcher "$fetcher"} ${box:+--box "$box"} \
+			${jail_base:+--endpoint "$jail_base"} || failed=1
+	else
+		printf "%s  %-52s %s\n" SKIP "job sandbox" "the app was started with AF_APP_JAIL=off"
+	fi
+
+	echo "af selftest in the image:"
+	"$engine" exec "$app_name" /app/af selftest || failed=1
+	return "$failed"
+}
+
+# app_tool runs af on the app's folders in a throwaway container with no
+# network: "app_tool <mount>... -- <af arguments>", a mount being
+# host:container:mode. The keys in this environment are handed over on its
+# stdin, only so that af can leave them out of what it writes.
+app_tool() {
+	local mounts=() label uopt=() v
+	label="$(selinux_label)"
+	while [ "$1" != -- ]; do
+		mounts+=(-v "$1${label}")
+		shift
+	done
+	shift
+	if [ "$engine" = "podman" ]; then
+		uopt=(--userns=keep-id)
+	fi
+	# shellcheck disable=SC2016 # expanded by the container's shell
+	local entry='
+		while IFS= read -r line; do
+			case "${line%%=*}" in *[!A-Z0-9_]*) continue ;; esac
+			export "${line%%=*}=${line#*=}"
+		done
+		line=""
+		exec /app/af "$@"'
+	for v in AF_API_KEY $(compgen -v AF_KEY_ || true); do
+		case "${!v:-}" in
+		"" | *$'\n'* | *$'\r'*) ;;
+		*) printf '%s=%s\n' "$v" "${!v}" ;;
+		esac
+	done | "$engine" run --rm -i --network none --read-only --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=64m" \
+		--cap-drop=ALL --security-opt no-new-privileges \
+		--user "$(id -u):$(id -g)" "${uopt[@]}" -e HOME=/tmp \
+		-v "${app_bin}:/app/af:ro${label}" "${mounts[@]}" -w /app "$image" sh -c "$entry" tool "$@"
+}
+
+# app_no_other_user stops when a running container other than the app itself
+# has the data folder.
+app_no_other_user() {
+	local c mounts
+	for c in $("$engine" ps --format '{{.Names}}'); do
+		[ "$c" != "$app_name" ] || continue
+		mounts="$("$engine" container inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' "$c" 2>/dev/null)" || continue
+		if grep -qxF -- "$app_data" <<<"$mounts"; then
+			die "container ${c} uses ${app_data} too; stop it first"
+		fi
+	done
+}
+
+app_known_save() {
+	local args=() with_db=0
+	[ "${1:-}" = save ] || die "app known: say save (./run app known save [--db] [--replace])"
+	shift
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--db) with_db=1 args+=(--with-db) ;;
+		--replace) args+=(--replace) ;;
+		*) die "app known save: unknown option $1 (only --db and --replace)" ;;
+		esac
+		shift
+	done
+	check_app_settings
+	resolve_app_paths
+	if [ "$with_db" = 1 ]; then
+		[ "$(app_state)" != running ] || die "the app is running, so its database is in use: ./run app down first, or leave out --db"
+		app_no_other_user
+	fi
+	[ -d "$app_known" ] || (umask 077 && mkdir -p "$app_known")
+	app_tool "${app_data}:/app/data:rw" "${app_known}:/app/known:rw" -- state save --db "/app/data/${app_db}" \
+		--settings /app/data/settings.json --known /app/known ${args[@]+"${args[@]}"} | sed "s|/app/known|${app_known}|g"
+	if [ "$(app_state)" = running ] &&
+		! grep -qx /app/known <<<"$("$engine" container inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$app_name")"; then
+		echo "the running app does not have it yet: ./run app down and then ./run app up"
+	fi
+}
+
+# app_reset moves the app's state (the database and its copies, the settings
+# and any file that is not af's) into a new folder under archive/ beside the
+# data folder, with a report on how it differed from the known state and
+# every session as files, puts the known state in its place and starts the
+# app again as it was. It deletes nothing.
+app_reset() {
+	local seed=0 export=1
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--seed) seed=1 ;;
+		--no-export) export=0 ;;
+		*) die "app reset: unknown option $1 (only --seed and --no-export)" ;;
+		esac
+		shift
+	done
+	check_app_settings
+	resolve_app_paths
+
+	# Everything that can be checked is, before anything is stopped.
+	[ -f "${app_known}/settings.json" ] ||
+		die "no known state set: ${app_known}/settings.json does not exist. ./run app known save keeps the settings as they are now"
+	if [ "$seed" = 1 ]; then
+		[ -f "${app_known}/af.db" ] || die "--seed: ${app_known} holds no af.db. ./run app known save --db keeps the database (with the app down)"
+		[ "$(head -c 15 "${app_known}/af.db")" = "SQLite format 3" ] || die "--seed: ${app_known}/af.db is not a database"
+	fi
+	app_tool -- state help </dev/null >/dev/null 2>&1 || die "${app_bin} cannot report on the state (af state); build a current one"
+	local why
+	why="$(app_tool "${app_known}:/app/known:ro" "${corpus_dir}:/app/corpus:ro" -- serve --in-container --check-settings \
+		--settings /app/known/settings.json 2>&1)" ||
+		die "the known settings would not start the app: ${why//\/app\/known/$app_known}"
+	app_no_other_user
+	local was flags="" mode="" jail="" started
+	was="$(app_state)"
+	if [ "$was" = running ]; then
+		flags="$("$engine" container inspect --format '{{index .Config.Labels "af.up-flags"}}' "$app_name")"
+		mode="$("$engine" container inspect --format '{{index .Config.Labels "af.address"}}' "$app_name")"
+		jail="$("$engine" container inspect --format '{{index .Config.Labels "af.jail"}}' "$app_name")"
+		started="$("$engine" container inspect --format '{{range .Mounts}}{{println .Destination .Source}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' "$app_name")"
+		for why in "/app/data ${app_data}" "/app/af ${app_bin}" "/app/data/${app_db}" "0.0.0.0:${app_port}"; do
+			grep -qxF -- "$why" <<<"$started" ||
+				die "the running ${app_name} was started with another data folder, database, binary or port than this command has:" \
+					"give the same AF_APP_DATA, AF_APP_DB, AF_APP_BIN and AF_APP_PORT as at its start"
+		done
+	fi
+	local root archive
+	root="$(dirname "$app_data")/archive"
+	(umask 077 && mkdir -p "$root")
+	[ "$(stat -c %d "$root")" = "$(stat -c %d "$app_data")" ] || die "${root} is on another file system than the data folder, so nothing can be moved there"
+	archive="${root}/$(date -u +%Y%m%dT%H%M%SZ)"
+	mkdir -m 700 "$archive" || die "could not make ${archive}"
+	mkdir -m 700 "${archive}/data"
+
+	app_down
+	echo "archive: ${archive}"
+	# A report or an export that fails does not stop the reset: what it would
+	# have read is moved to the archive as it is.
+	local report=(state report --db "/app/data/${app_db}" --settings /app/data/settings.json --known /app/known) verdict
+	local on=("${app_data}:/app/data:rw" "${app_known}:/app/known:ro")
+	if app_tool "${on[@]}" -- "${report[@]}" >"${archive}/report.txt" 2>"${archive}/report-errors.txt" &&
+		app_tool "${on[@]}" -- "${report[@]}" --json >"${archive}/report.json" 2>>"${archive}/report-errors.txt"; then
+		verdict="$(head -n 1 "${archive}/report.txt")"
+	else
+		verdict="the report could not be made (${archive}/report-errors.txt)"
+	fi
+	if [ "$export" = 1 ] && [ -f "${app_data}/${app_db}" ]; then
+		mkdir -m 700 "${archive}/sessions"
+		if app_tool "${app_data}:/app/data:rw" "${archive}/sessions:/app/out:rw" -- board export --all --out /app/out \
+			--db "/app/data/${app_db}" --settings /app/data/settings.json >"${archive}/export.txt" 2>&1; then
+			tail -n 1 "${archive}/export.txt"
+		else
+			echo "run: not every session was exported (${archive}/export.txt); the database itself is in the archive" >&2
+		fi
+	fi
+
+	local f n
+	if [ -d "${app_data}/logs" ] && [ ! -L "${app_data}/logs" ]; then
+		cp -a "${app_data}/logs" "${archive}/data/logs"
+	fi
+	while IFS= read -r -d '' f; do
+		n="$(basename "$f")"
+		if [ ! -L "$f" ]; then
+			case "$n" in
+			viewer-token) [ ! -f "$f" ] || continue ;;
+			logs) [ ! -d "$f" ] || continue ;;
+			esac
+		fi
+		mv -- "$f" "${archive}/data/${n}" ||
+			die "could not move ${f} to ${archive}/data. Nothing is lost: what was moved is there, the rest is still in ${app_data}. The app is stopped"
+	done < <(find "$app_data" -mindepth 1 -maxdepth 1 -print0)
+
+	(umask 077 && cp -- "${app_known}/settings.json" "${app_data}/settings.json")
+	if [ "$seed" = 1 ]; then
+		(umask 077 && cp -- "${app_known}/af.db" "${app_data}/${app_db}")
+	fi
+	chmod 600 "${app_data}/settings.json"
+	echo "state before the reset: ${verdict}"
+	if [ "$was" != running ]; then
+		echo "reset done. The app was not running, so it was not started: ./run app up"
+		return
+	fi
+	local up=()
+	read -r -a up <<<"$flags"
+	app_address="${mode:-$app_address}"
+	AF_APP_JAIL="${jail:-on}" app_up ${up[@]+"${up[@]}"}
+	echo "state before the reset: ${verdict}"
+	echo "archive: ${archive}"
+}
+
+app() {
+	case "${1:-}" in
+	up)
+		shift
+		app_up "$@"
+		;;
+	down) app_down ;;
+	status) app_status ;;
+	url)
+		shift
+		app_url "$@"
+		;;
+	check) app_check ;;
+	box-image) app_box_build ;;
+	known)
+		shift
+		app_known_save "$@"
+		;;
+	reset)
+		shift
+		app_reset "$@"
+		;;
+	*) usage ;;
+	esac
+}
+
+[ "$#" -ge 1 ] || usage
+case "$1" in
+-h | --help | help) usage ;;
+snapshot)
+	shift
+	snapshot "$@"
+	;;
+check)
+	shift
+	check "$@"
+	;;
+gateway)
+	shift
+	gateway "$@"
+	;;
+app)
+	shift
+	app "$@"
+	;;
+-*) usage ;;
+*)
+	name="$1"
+	shift
+	sandbox_args "$name"
+	if [ "$engine" = "podman" ] && [ -n "${AF_API_KEY:-}" ]; then
+		case "$AF_API_KEY" in *$'\n'* | *$'\r'*) die "AF_API_KEY holds a line break; refusing to pass it" ;; esac
+		exec "$engine" "${args[@]}" --preserve-fds 1 "$image" sh -c "$key_fd_entry" run \
+			/af run --root /corpus --db /data/af.db "$@" 3< <(printf 'AF_API_KEY=%s\n' "$AF_API_KEY")
+	fi
+	exec "$engine" "${args[@]}" "$image" /af run --root /corpus --db /data/af.db "$@"
+	;;
+esac
