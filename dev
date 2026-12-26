@@ -5,10 +5,9 @@
 #   ./dev go build -o bin/af ./cmd/af
 #   ./dev bin/af runs
 #
-# Only this repo is mounted read-write. The sibling ../Norma checkout (consumed
-# through a go.mod replace directive) is mounted read-only beside it. Nothing
-# else from the parent directory is visible inside the container. Module and
-# build caches live in a named volume so repeat runs are fast.
+# Only this repo is mounted, read-write. Nothing else from the parent directory
+# is visible inside the container. Go modules are downloaded on first use.
+# Module and build caches live in a named volume so repeat runs are fast.
 #
 # Environment passed through: AF_BASE_URL, AF_MODEL, and AF_API_KEY (with
 # podman on a file descriptor, never in the container's stored settings).
@@ -56,7 +55,6 @@ fi
 
 args+=(
 	-v "${repo_dir}:/src/${repo_name}${label}"
-	-v "${parent_dir}/Norma:/src/Norma:ro${label:+,${label#:}}"
 	-v "${cache_volume}:/cache"
 	-e GOMODCACHE=/cache/mod
 	-e GOCACHE=/cache/build

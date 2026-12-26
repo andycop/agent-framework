@@ -50,9 +50,8 @@ how the model would have responded to it.
 ## Running
 
 Go is not needed on the host. `./dev` runs any command in a
-`golang:1.26-bookworm` container (Podman or Docker) with the parent directory
-mounted, so the sibling `../Norma` checkout is visible, and a persistent
-module/build cache volume.
+`golang:1.26-bookworm` container (Podman or Docker) with this repo mounted and
+a persistent module/build cache volume. Modules are downloaded on first use.
 
 ```sh
 ./dev go vet ./...
@@ -649,9 +648,10 @@ The tables are meant to be read directly, e.g.
 
 ## Norma
 
-The agent loop is [Norma](https://github.com/Autumn-27/norma) (Apache-2.0),
-consumed from a local checkout through `replace github.com/Autumn-27/norma =>
-../Norma` in `go.mod`. The adapter uses `harness.Query` directly, with a
+The agent loop is [Norma](https://github.com/BaaRai/Norma) (Apache-2.0). Its
+module path is `github.com/Autumn-27/norma`, so `go.mod` pins it with `replace
+github.com/Autumn-27/norma => github.com/BaaRai/Norma v0.4.14`. To work
+against a local checkout, point that replace at its folder. The adapter uses `harness.Query` directly, with a
 `harness.Recorder` to write ledger rows and a `harness.Compactor` that also
 implements `harness.ContextView` to project each request. Norma's `noa`,
 `subagent` and `coordinator` packages are not used.
