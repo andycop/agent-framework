@@ -65,7 +65,7 @@ export function listNote(ep) {
   const key = ep.key_problem ? ` Its key is missing: ${ep.key_problem}.` : '';
   switch (ep.source) {
     case 'endpoint': return `Models as listed by the endpoint itself.${key}`;
-    case 'hand-written': return `${ep.problem || 'The endpoint did not list its models'}. Showing the models written by hand in Settings.${key}`;
+    case 'hand-written': return `${ep.problem || 'The endpoint did not list its models'}. Showing the models written by hand in Server settings.${key}`;
     default: return `${ep.problem || 'No models are known for this endpoint'}. Choose "Not listed" and type a model name.${key}`;
   }
 }

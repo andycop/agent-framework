@@ -14,7 +14,6 @@ package serve
 // same allow-lists and ceilings as a start.
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,6 +74,14 @@ type draftSettingsJSON struct {
 	MeasuredRatios map[string]measuredRatioJSON `json:"measured_ratios"`
 	// ModelFactsBounds are the bounds of each model fact, [min, max].
 	ModelFactsBounds map[string][2]float64 `json:"model_facts_bounds"`
+	// Advisory is the worst case of running the session as it is set now (a
+	// draft, or one with a goal ready), for the person: null when there is
+	// nothing to run, the settings would be refused, or an agent asks.
+	Advisory *advisoryJSON `json:"advisory"`
+	// NoEstimate is why there is none when the settings would be refused, in
+	// the words Run would answer with, and Field the setting at fault.
+	NoEstimate string `json:"no_estimate,omitempty"`
+	NoField    string `json:"no_estimate_field,omitempty"`
 }
 
 // fromFactJSON is one setting filled from a model's facts.
@@ -148,8 +155,8 @@ func (s *Server) measuredRatios(ctx context.Context, models []string) map[string
 func (s *Server) fromFacts(cfg board.Config, facts board.FactsTable) map[string]fromFactJSON {
 	out := map[string]fromFactJSON{}
 	ceiling := s.contextCeiling()
-	def := s.endpointModels()[endpointKey(cfg.Endpoint)].Default
-	modelOf := func(r string) string { return cmp.Or(cfg.Role(r).Model, def) }
+	cfg = s.withModels(cfg)
+	modelOf := func(r string) string { return cfg.Role(r).Model }
 	callsModel, calls := "", 0
 	for _, r := range []string{board.RolePlanner, board.RoleWorker, board.RoleReviewer} {
 		f, ok := facts.RoleFacts(cfg, r)
@@ -246,6 +253,32 @@ func (s *Server) endpointModels() map[string]endpointModelsJSON {
 	return out
 }
 
+// withModels is c with the model each role runs on here: its own, else the
+// default model of c's endpoint (board.Config.WithModels). The run, the
+// estimate, the model facts and the form's "default (...)" all go by it. A
+// role is left without one when there is neither.
+func (s *Server) withModels(c board.Config) board.Config {
+	return c.WithModels(s.defaultModel(c))
+}
+
+// defaultModel is the default model of c's endpoint, "" when it has none. Only
+// the server's own endpoint has one: a named endpoint has no setting for it.
+func (s *Server) defaultModel(c board.Config) string {
+	return s.endpointModels()[endpointKey(c.Endpoint)].Default
+}
+
+// noModelError says which roles have no model to run on.
+func noModelError(c board.Config, roles []string) error {
+	where, one := "this server", "one"
+	if name := endpointKey(c.Endpoint); name != "" {
+		where = "the endpoint " + name
+	}
+	if len(roles) > 1 {
+		one = "one for each"
+	}
+	return fmt.Errorf("no model is set for %s, and %s has no default model: choose %s in Session settings, Size and cost", board.RolesText(roles), where, one)
+}
+
 // endpointKey is a configuration's endpoint as endpointModels keys it.
 func endpointKey(name string) string {
 	if name == defaultEndpointName {
@@ -310,7 +343,7 @@ func (s *Server) settingsGroups(current board.Config) []board.SettingGroup {
 		eps = s.settings.endpoints(f)
 	}
 	models := s.endpointModels()
-	facts := s.draftFacts()
+	facts, runs := s.draftFacts(), s.withModels(current)
 	for gi := range groups {
 		for fi := range groups[gi].Fields {
 			f := &groups[gi].Fields[fi]
@@ -320,16 +353,20 @@ func (s *Server) settingsGroups(current board.Config) []board.SettingGroup {
 			switch {
 			case strings.HasSuffix(f.Key, ".context_window"):
 				// The model's window, when the settings file knows it.
-				if mf, ok := facts.RoleFacts(current, strings.TrimSuffix(f.Key, ".context_window")); ok && mf.ContextWindow > 0 {
+				if mf, ok := facts.RoleFacts(runs, strings.TrimSuffix(f.Key, ".context_window")); ok && mf.ContextWindow > 0 {
 					w := board.ClampWindow(mf.ContextWindow, s.contextCeiling())
 					f.Default = w
 					f.Help += fmt.Sprintf(" This model's window is %d tokens (from the endpoint's settings).", mf.ContextWindow)
 					if w < mf.ContextWindow {
 						f.Help += fmt.Sprintf(" This server allows up to %d.", w)
 					}
+				} else {
+					f.Help += fmt.Sprintf(" The estimate counts an unknown window as %s tokens.", grouped(ceilTokens))
 				}
+			case f.Key == "limits.max_model_calls":
+				f.Help += " The estimate counts each at the dearer of the worker's and the reviewer's model, or at the worker's when no reviewer checks the answer."
 			case f.Key == "max_concurrent_calls":
-				if n := facts.SessionCalls(current); n > 0 {
+				if n := facts.SessionCalls(runs); n > 0 {
 					f.Default = n
 					f.Help += fmt.Sprintf(" These models take %d at once (from the endpoint's settings).", n)
 				}
@@ -420,8 +457,13 @@ func (s *Server) checkDraftSettings(c board.Config, only []string) (board.Config
 	}
 	// A model must be one the endpoint lists, when it lists any (checked
 	// for every role when the endpoint changes, since the lists change
-	// with it); empty means the endpoint's default, which must exist.
+	// with it); empty means the endpoint's default, which must exist for a
+	// role that will run.
 	models := s.endpointModels()[endpointKey(c.Endpoint)]
+	none := slices.DeleteFunc(c.NoModel(models.Default), func(r string) bool { return !check(r+".model") && !check("endpoint") })
+	if len(none) > 0 {
+		return c, none[0] + ".model", noModelError(c, none)
+	}
 	for _, r := range []string{board.RolePlanner, board.RoleWorker, board.RoleReviewer} {
 		key := r + ".model"
 		if !check(key) && !check("endpoint") {
@@ -429,8 +471,6 @@ func (s *Server) checkDraftSettings(c board.Config, only []string) (board.Config
 		}
 		m := c.Role(r).Model
 		switch {
-		case m == "" && models.Default == "":
-			return c, key, errors.New("choose a model: this endpoint has no default model")
 		case m == "":
 		case checkModelName(m) != nil:
 			return c, key, checkModelName(m)
@@ -499,7 +539,8 @@ func (s *Server) loadSessionConfig(w http.ResponseWriter, r *http.Request) (*sto
 	return db, sess, cfg, true
 }
 
-func (s *Server) settingsJSON(ctx context.Context, db *store.DB, sess store.Session, cfg board.Config) draftSettingsJSON {
+func (s *Server) settingsJSON(r *http.Request, db *store.DB, sess store.Session, cfg board.Config) draftSettingsJSON {
+	ctx := r.Context()
 	state, _ := board.StateOf(ctx, db, sess)
 	facts := s.draftFacts()
 	models := s.endpointModels()
@@ -516,10 +557,69 @@ func (s *Server) settingsJSON(ctx context.Context, db *store.DB, sess store.Sess
 	if seed != nil {
 		lockRoot(groups, seed.Source)
 	}
-	return draftSettingsJSON{Session: sess.ID, State: state, Editable: sess.Draft && sess.EndedAt.IsZero(), CopiedFrom: sess.CopiedFrom,
+	advisory, field, problem := s.sessionAdvisory(r, db, sess, cfg)
+	out := draftSettingsJSON{Session: sess.ID, State: state, Editable: sess.Draft && sess.EndedAt.IsZero(), CopiedFrom: sess.CopiedFrom,
 		SeededFrom: seedJSONOf(seed, 0),
 		Settings:   board.SettingsOf(sess.Goal, cfg), Groups: groups, ModelsByEndpoint: models, ModelFacts: facts,
-		FromFacts: s.fromFacts(cfg, facts), MeasuredRatios: s.measuredRatios(ctx, names), ModelFactsBounds: modelFactsBounds()}
+		FromFacts: s.fromFacts(cfg, facts), MeasuredRatios: s.measuredRatios(ctx, names), ModelFactsBounds: modelFactsBounds(),
+		Advisory: advisory, NoField: field}
+	if problem != nil {
+		out.NoEstimate = strings.TrimPrefix(problem.Error(), "board: ")
+	}
+	return out
+}
+
+// sessionAdvisory is the advice on running the session now, as Run would
+// reserve for it. When the settings would be refused there is none: it returns
+// the refusal, and the setting at fault.
+func (s *Server) sessionAdvisory(r *http.Request, db *store.DB, sess store.Session, cfg board.Config) (*advisoryJSON, string, error) {
+	if s.launcher == nil || fromAgent(r) || sess.Draft && !sess.EndedAt.IsZero() {
+		return nil, "", nil
+	}
+	if !sess.Draft {
+		if gs, err := db.SessionGoals(r.Context(), sess.ID); err != nil || nextReadyGoal(gs) == 0 {
+			return nil, "", nil
+		}
+	}
+	spec, field, err := s.sessionSpec(sess, cfg)
+	if err != nil {
+		return nil, field, err
+	}
+	shares, _, err := s.pricedShares(spec)
+	if err != nil {
+		return nil, "", err
+	}
+	s.limits.mu.Lock()
+	defer s.limits.mu.Unlock()
+	s.settleLocked(r.Context())
+	return s.advisoryLocked(shares, s.moneyLocked()), "", nil
+}
+
+// sessionSpec is the job that runs the session with these settings, or the
+// setting that stops it.
+func (s *Server) sessionSpec(sess store.Session, cfg board.Config) (spec LaunchSpec, field string, err error) {
+	checked, field, err := s.checkDraftSettings(cfg, nil)
+	if err != nil {
+		return spec, field, err
+	}
+	ep, err := s.findEndpoint(cfg.Endpoint)
+	if err != nil {
+		return spec, "endpoint", err
+	}
+	// AF_MODEL is what the runner gives a role without a model of its own
+	// (boardFactory): the endpoint's default, never another role's. With no
+	// default it is left out, and every role that runs has its own.
+	def := s.defaultModel(cfg)
+	if def != "" {
+		if err := checkModelName(def); err != nil {
+			return spec, "endpoint", err
+		}
+	}
+	// The runner reads only the draft's folder; the calls and tokens its own
+	// limits allow are held for it until it ends (limits.go).
+	return LaunchSpec{Subcommand: "board", Args: []string{"run", sess.ID, "-db=" + s.path, "-detach"}, Env: ep.env(def),
+		Endpoints: []string{ep.Name}, Root: checked.Root, Session: sess.ID, Config: sess.ConfigJSON,
+		Shares: sessionShares(checked.WithModels(def), s.draftFacts(), s.contextCeiling())}, "", nil
 }
 
 func (s *Server) handleDraftSettings(w http.ResponseWriter, r *http.Request) {
@@ -527,7 +627,7 @@ func (s *Server) handleDraftSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.settingsJSON(r.Context(), db, sess, cfg))
+	writeJSON(w, http.StatusOK, s.settingsJSON(r, db, sess, cfg))
 }
 
 // writeSettingsRefusal writes a refused setting: 400 {error, field}.
@@ -654,7 +754,7 @@ func (s *Server) handleDraftUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.settingsJSON(r.Context(), db, after, acfg))
+	writeJSON(w, http.StatusOK, s.settingsJSON(r, db, after, acfg))
 }
 
 // handleDraftRun runs a draft: a start like any other (limits, reserve,
@@ -680,7 +780,7 @@ func (s *Server) handleDraftRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	goal, config := 0, sess.ConfigJSON // a follow-on goal run (followon_api.go)
+	goal := 0 // a follow-on goal run (followon_api.go)
 	if !sess.Draft {
 		gs, err := db.SessionGoals(r.Context(), sess.ID)
 		if err != nil {
@@ -699,30 +799,20 @@ func (s *Server) handleDraftRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "session "+sess.ID+" is not a draft: it has been run already")
 		return
 	}
-	checked, field, err := s.checkDraftSettings(cfg, nil)
+	spec, field, err := s.sessionSpec(sess, cfg)
 	if err != nil {
 		writeSettingsRefusal(w, field, err)
 		return
 	}
-	model := cmpOr(cfg.Planner.Model, cfg.Worker.Model, cfg.Reviewer.Model)
-	env, ep, err := s.jobEnvAt(cfg.Endpoint, model)
-	if err != nil {
-		writeSettingsRefusal(w, "endpoint", err)
-		return
-	}
-	// The runner reads only the draft's folder; the calls and tokens its
-	// own limits allow are held for it until it ends (limits.go). A
-	// follow-on goal starts the same way: af board run ID marks the goal
+	// A follow-on goal starts the same way: af board run ID marks the goal
 	// started, and its runner works on it with a fresh allowance.
 	if goal > 0 {
-		config = ""
+		spec.Config = ""
 		aw := &addGoalTo{ResponseWriter: w, n: goal}
 		defer aw.finish()
 		w = aw
 	}
-	s.startJob(w, r, LaunchSpec{Subcommand: "board", Args: []string{"run", sess.ID, "-db=" + s.path, "-detach"}, Env: env,
-		Endpoints: []string{ep.Name}, Root: checked.Root, Session: sess.ID, Config: config,
-		Shares: sessionShares(checked, s.draftFacts(), s.contextCeiling())})
+	s.startJob(w, r, spec)
 }
 
 func cmpOr(vs ...string) string {

@@ -480,7 +480,7 @@ export function settingsListOut(sid, b) {
   const head = { ok: true, id: sid, list: 'settings', state: cell(b && b.state, 20), editable: !!(b && b.editable), cols: SESSION_LISTS.settings };
   if (b && b.copied_from) head.copied_from = cell(b.copied_from, 40);
   if (b && b.seeded_from) head.seeded = seededText(b.seeded_from);
-  head.lines = Object.values(fs).map((f) => line(cell(f.key, 60), cell(valText(vals[f.key]) || (f.default !== undefined && f.default !== null && f.default !== '' ? `(default ${valText(f.default)})` : ''), 160),
+  head.lines = Object.values(fs).map((f) => line(cell(f.key, 60), cell(valText(vals[f.key]) || (f.default !== undefined && f.default !== null && f.default !== '' ? `(default ${valText(f.default)})` : /\.model$/.test(f.key) ? '(not set)' : ''), 160),
     cell(f.kind, 10), cell((f.locked ? 'fixed: ' : '') + optText(f), 160), cell(f.group + (f.advanced ? ' (advanced)' : ''), 30), cell(f.label, 80)));
   head.next = head.editable ? 'a draft: af.view.openForm("session-settings", { key: value }, { session }) fills them for the person; pin or propose by key' : 'fixed: it has run. af.write.copy(id) makes a new draft with these settings';
   head.untrusted = UNTRUSTED;
@@ -878,7 +878,7 @@ export function settingsOut(write, b) {
 // ---------- write ----------
 // Starts through af.write are allowed only when af serve runs with
 // --write --agent-may-start, and every start is held by the server's limits
-// (one job at a time, starts per hour and in total, a model-call budget,
+// (one job at a time, starts per hour and in total,
 // running sessions, ceilings on turns, duration and fork runs) and audited.
 export const WRITE_KINDS = Object.freeze(['run', 'fork', 'chat']);
 export const WRITES = Object.freeze(['preview', 'start', 'stop', 'changes', 'answer', 'direct', 'stopSession', 'run', 'copy', 'deleteDraft', 'addGoal', 'deleteGoal']);
@@ -1240,11 +1240,11 @@ export function screenOut(st, opts) {
     const ids = (open) => secs.filter((x) => x.open === open).map((x) => cell(x.sec, 20)).join(', ');
     if (secs.length) o.sections = cell([ids(true) && 'open: ' + ids(true), ids(false) && 'closed: ' + ids(false)].filter(Boolean).join('; '), 200);
     o.shows = cell(!st.goal ? 'no goal chosen' : st.goal === 'new' ? 'a new goal: the chat, where the person writes what they want' : w.missing ? 'a goal that is not in the list' : `${w.kind === 'session' ? 'a board session' : w.kind === 'chat' ? 'a chat' : w.kind === 'runs' ? 'single runs of one task' : 'a goal'}${w.state ? ', ' + stateWords(w.state) : ''}; no calls, rows or forks here: "Look inside" opens a run in Inspect`, 200);
-    if (w.draft) controls.push(`a draft: nothing has run; Settings ${w.settings || 'not open'}, then the person's Run`);
+    if (w.draft) controls.push(`a draft: nothing has run; Session settings ${w.settings || 'not open'}, then the person's Run`);
     if (w.waiting) controls.push(`${w.waiting} decision${w.waiting === 1 ? '' : 's'} waiting for the person` + (w.late || w.held ? ` (${[w.late ? `${w.late} late: its default applied, "Answer late" still answers` : '', w.held ? `${w.held} held: the team waits for it` : ''].filter(Boolean).join('; ')})` : ''));
     if (w.parked) controls.push(w.parked === 'runner gone' ? 'parked, and its runner is gone: the banner says how to end or resume it' : 'parked: the session waits, its banner says for what');
     if (w.advanced && w.advanced.length) {
-      // The advanced settings groups (settings-group n), each with what it
+      // The groups under Advanced (settings-group n), each with what it
       // sums up; af.session(id, { list: "settings" }) has every value.
       o.settings_groups = w.advanced.slice(0, 8).map((g) => cell(`${g.label} (${g.open ? 'open' : 'folded'})${g.summary ? ': ' + g.summary : ''}`, 100));
       o.untrusted = UNTRUSTED;
@@ -1315,7 +1315,7 @@ export function screenOut(st, opts) {
     }
     o.selected = selText(st.sel);
   }
-  controls.push(`left list: ${st.left === 'sessions' ? 'Sessions (Work)' : st.left === 'goals' ? 'Goals' : st.list === 'groups' ? 'Groups' : 'Runs'}`, st.write ? 'header buttons: New run, Settings, AI / API' : 'header: read-only, AI / API button');
+  controls.push(`left list: ${st.left === 'sessions' ? 'Sessions (Work)' : st.left === 'goals' ? 'Goals' : st.list === 'groups' ? 'Groups' : 'Runs'}`, st.write ? 'header buttons: New run, Server settings, AI / API' : 'header: read-only, AI / API button');
   o.controls = controls.map((c) => cell(c, 120));
   if (st.dialog) o.dialog = cell(`${st.dialog} is open on top of the page`, 120);
   if (st.job) o.job = cell(`af ${st.job.command}: ${st.job.state}`, 60);
@@ -1604,7 +1604,7 @@ export function endpointsOut(b) {
   const eps = (b && b.endpoints) || [];
   const o = { ok: true, default_endpoint: cell(b.default_endpoint || '', 60) || null, default_model: cell(b.default_model || '', 80) || null };
   o.endpoints = eps.map((e) => {
-    const src = e.source === 'endpoint' ? 'listed by the endpoint' : e.source === 'hand-written' ? 'written in Settings' : 'none known';
+    const src = e.source === 'endpoint' ? 'listed by the endpoint' : e.source === 'hand-written' ? 'written in Server settings' : 'none known';
     const bits = [e.default ? 'default' : '', e.key_set ? 'key set' : 'no key', `${(e.models || []).length} models (${src})`];
     return cell(`${e.name}: ${bits.filter(Boolean).join(', ')}`, 200);
   });
@@ -1718,16 +1718,16 @@ export const TARGETS = Object.freeze({
   'session-goal': TG('work', 'one goal of the session, by its number', '#workPane li.wk-goal', { params: { n: 'int' }, pick: 'attr', attr: 'data-goal-n' }),
   'goal-run': TG('work', 'the Run button of the goal ready to run', '#workPane .wk-grun'),
   'goal-add': TG('work', 'the box to add a follow-on goal, or the link that opens it', '#workPane .wk-gadd, #workPane .wk-gadd-head'),
-  'copy-with-board': TG('work', 'the "Copy with the board" button in Settings\' foot (af.view.openSection("settings") first): a new draft that starts with this session\'s findings and finished tasks', '#workPane .wk-copyboard'),
+  'copy-with-board': TG('work', 'the "Copy with the board" button in the foot of Session settings (af.view.openSection("settings") first): a new draft that starts with this session\'s findings and finished tasks', '#workPane .wk-copyboard'),
   'seeded-from': TG('work', 'the line on a seeded copy saying what it carried from which session, and that session\'s goals then', '#workPane .wk-seed'),
   'carried-task': TG('work', 'one task carried from the session this was copied from (history: nobody works on it)', '#workPane .wt-task.carried, #workPane .wt-note.task.carried', { params: { n: 'int' }, pick: 'item' }),
   'carried-finding': TG('work', 'one finding carried from the session this was copied from, on the Board tab', '#workPane .wk-find.carried', { params: { n: 'int' }, pick: 'item' }),
   'work-new-only': TG('work', 'the task list\'s filter that hides what was carried over', '#workPane .wk-newonly'),
   'work-chat-offer': TG('work', 'the offer above the chat to open another conversation (Open it, Dismiss)', '#workPane .wk-chatoffer'),
   'work-data-problem': TG('work', 'the panel that says the server cannot read its data, and what to do', '#workPane .wk-dataprob'),
-  'settings-group': TG('work', 'one advanced settings group, folded until opened', '#workPane .wk-settings details.wk-sgroup.adv', { params: { n: 'int' }, pick: 'item' }),
+  'settings-group': TG('work', 'one group of the session\'s settings under Advanced, folded until opened', '#workPane .wk-settings details.wk-sgroup.adv', { params: { n: 'int' }, pick: 'item' }),
   'work-answer': TG('work', 'the answer', '#workPane .wk-fold[data-sec="answer"]'),
-  'work-settings': TG('work', 'the session\'s settings (editable in a draft)', '#workPane .wk-fold[data-sec="settings"]'),
+  'work-settings': TG('work', 'Session settings: this session\'s own (editable in a draft)', '#workPane .wk-fold[data-sec="settings"]'),
   'work-run': TG('work', 'the Run button at the head: a draft\'s, or the next ready goal\'s ("Run goal N")', '#workPane .wk-run'),
   'work-goal-filter': TG('work', 'the task list\'s goal filter: the tasks of every goal or of one', '#workPane select.wk-gfilter'),
   'work-board': TG('work', 'the Board tab: the tasks by round of planning and the findings each made and used, as notes or as a list', '#wt-view-board'),
@@ -1750,9 +1750,9 @@ export const TARGETS = Object.freeze({
   'experiment-faces': TG('group', 'the experiment\'s faces: Branches and spread, Compare', '.exp-faces'),
   'spread-box': TG('group', 'the spread of repeats: how far the repeats of a setting differ', '#groupPane .grp-spread-box', { all: true }),
   'experiment-compare-head': TG('group', 'the header above the comparison on the Compare face', '#expHeadC'),
-  'header-buttons': TG('any', 'the buttons at the top right: New run, Settings, AI / API', '#actions'),
+  'header-buttons': TG('any', 'the buttons at the top right: New run, Server settings, AI / API', '#actions'),
   'new-run-button': TG('any', 'the New run button (write mode)', '#actions button', { text: 'New run' }),
-  'settings-button': TG('any', 'the Settings button (write mode)', '#actions button', { text: 'Settings' }),
+  'settings-button': TG('any', 'the Server settings button (write mode)', '#actions button', { text: 'Server settings' }),
   'api-button': TG('any', 'the AI / API button', '#btnApi'),
   'run-list': TG('any', 'the list of runs (or groups) on the left', '#runs'),
   'list-switch': TG('any', 'the Runs / Groups switch above the list', '#navSeg'),
@@ -2097,7 +2097,7 @@ export const HELP = {
     'af.view.propose(field, value, { text, agent }) on an open form shows the value',
     '  beside the field without setting it (a list: every choice, yours marked),',
     '  with "Use this" and "No". af.view.applyProposal(n) sets it yourself.',
-    'af.view.submitForm("settings") saves Settings; the server says what it takes.',
+    'af.view.submitForm("settings") saves Server settings; the server says what it takes.',
     'af.changes() reports pin outcomes: dismissed, accepted, declined, changed.',
     '',
     'Showing someone around: one thing at a time. Show it (af.view.*), point or',
@@ -2109,7 +2109,7 @@ export const HELP = {
   forms: [
     'af.view.openForm(kind, prefill, { note, agent }) opens a form on the page and',
     'fills it. It never presses Start: a run or fork starts from the person, or',
-    'from af.write with --agent-may-start. Settings: af.view.submitForm.',
+    'from af.write with --agent-may-start. Server settings: submitForm.',
     'kind and its fields:',
     '  run: root, task, endpoint, model, policy, tools (list), max_turns,',
     '    max_duration, target, window, temperature',
@@ -2126,7 +2126,7 @@ export const HELP = {
     '    "settings" })); option session. refused: what the server would not take.',
     '  chat: Work\'s chat: conversation ("new" or an id), message, endpoint,',
     '    chat_model, root (when it shows a Folder list). Team fields (models,',
-    '    workers, brief) are the draft session\'s Settings.',
+    '    workers, brief) are in the draft\'s Session settings.',
     'Values are checked first (bad-input opens nothing). The answer lists filled,',
     'not_set and set_hidden (set, but hidden now). An open form is never replaced',
     '(busy). Pin what is still an open question.',

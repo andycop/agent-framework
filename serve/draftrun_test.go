@@ -110,8 +110,15 @@ func TestSessionShares(t *testing.T) {
 		{"defaults, windows unknown", nil, nil, 366, 366 * ceilTokens},
 		{"defaults, windows known", nil, facts, 366, 366 * 32768},
 		{"a window over the ceiling", func(c *board.Config) { c.Planner.Model = "big" }, facts, 366, 66*ceilTokens + 300*32768},
-		{"windows set", func(c *board.Config) { c.Planner.Window, c.Worker.Window, c.Reviewer.Window = 100_000, 8000, 16_000 }, facts, 366, 66*100_000 + 300*16_000},
-		{"one work window unknown", func(c *board.Config) { c.Planner.Window, c.Worker.Window = 1000, 8000 }, nil, 366, 66*1000 + 300*ceilTokens},
+		{"windows set", func(c *board.Config) {
+			c.Planner.Window, c.Worker.Window, c.Reviewer.Window = 100_000, 8000, 16_000
+			c.GoalDecider = board.DeciderReviewer
+		}, facts, 366, 66*100_000 + 300*16_000},
+		{"windows set, no reviewer", func(c *board.Config) { c.Planner.Window, c.Worker.Window, c.Reviewer.Window = 100_000, 8000, 16_000 }, facts, 366, 66*100_000 + 300*8000},
+		{"one work window unknown", func(c *board.Config) {
+			c.Planner.Window, c.Worker.Window = 1000, 8000
+			c.GoalDecider = board.DeciderReviewer
+		}, nil, 366, 66*1000 + 300*ceilTokens},
 		{"few wakes", func(c *board.Config) { c.Limits.MaxPlannerWakes, c.Planner.MaxTurns = 2, 3; c.Limits.SetClosing(0) }, facts, 306, 306 * 32768},
 	} {
 		c := board.Defaults()

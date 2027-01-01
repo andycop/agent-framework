@@ -127,7 +127,7 @@ read the snapshots under `corpus/` only.
 
 - **The default endpoint** goes through `af-gateway`: inside, `AF_BASE_URL` is `http://gateway:<port of
   AF_GATEWAY_TARGET>` plus the path of your `AF_BASE_URL` (or `AF_APP_BASE_URL` as given). The scheme is always http.
-- **Named endpoints** are added in Settings in setup mode, or in `data/settings.json` (`model_endpoints`); `af settings
+- **Named endpoints** are added in Server settings in setup mode, or in `data/settings.json` (`model_endpoints`); `af settings
   --endpoints` lists them. Each needs a name, a base URL and, if it takes a key, the name of the variable that holds it,
   written `env:AF_KEY_<NAME>`. Put the key itself in `.env`. This is the way to use an https endpoint:
 
@@ -228,7 +228,7 @@ The known state is a folder beside the data folder, `known-state/` (or `AF_APP_K
 It refuses when there is no known state, and nothing resets by itself. The archive's `data/` is the old state as it was, so a key someone
 wrote into it is still there; the report and the sessions hold none.
 
-**What differs, and what was refused.** Settings shows a "Known state" block, and `af state report --db FILE --known DIR [--json]` prints the
+**What differs, and what was refused.** Server settings shows a "Known state" block, and `af state report --db FILE --known DIR [--json]` prints the
 same and more: settings that differ and who changed them through the viewer, files in the data folder that are not af's, and the requests that
 were refused, by session and agent. A session's header shows how many. Refusals and settings changes are counted from the start of the
 database, so a reset begins at zero.

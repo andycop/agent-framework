@@ -13,9 +13,8 @@
 // list on the left, and switches which panes are shown. Work's own pane is
 // drawn by work.js.
 import { $, h, S, api, when, firstLine, clipText, runStatus, writeHash, sessionInfo, sessionInfoCached } from './core.js';
-import { renderWork, hostChat, waitingTotal, renderWaiting, firstWaiting, budgetWaiting, pollWaiting } from './work.js';
+import { renderWork, hostChat, waitingTotal, renderWaiting, firstWaiting } from './work.js';
 import { renderActiveTab } from './view.js';
-import { openBudget } from './write.js';
 
 const M = {
   left: 'goals', // the left column: 'goals' or 'runs' (every run, as before the modes)
@@ -408,7 +407,7 @@ export function renderModeBar() {
   const x = M.lastGroup ? groupOf(M.lastGroup) : null;
   const sameGoal = (k) => g && k && k.key === g.key;
   const steps = [
-    { id: 'work', n: 1, name: 'Work', subject: goalShort(g), go: () => goWork(g ? g.key : S.goal), on: true },
+    { id: 'work', n: 1, name: 'Work', subject: goalShort(g), full: g && g.title, go: () => goWork(g ? g.key : S.goal), on: true },
     // From Experiment, Inspect is the base run at the call it forked from.
     { id: 'inspect', n: 2, name: 'Inspect', subject: mode === 'experiment' ? (back ? back.label.replace(/^Inspect: /, '') : '')
       : S.runId && (mode !== 'work' || sameGoal(goalOfRun(S.runId))) ? runLabel(S.runId) : '',
@@ -427,7 +426,8 @@ export function renderModeBar() {
     kids.push(h('button', {
       type: 'button', class: 'mb-step' + (current ? ' current' : ''), 'aria-current': current ? 'step' : null,
       disabled: !current && !s.on ? true : null, data: { mode: s.id },
-      title: current ? `You are in ${s.name}` + (s.subject ? `: ${s.subject}` : '') : s.on ? `Go to ${s.name}: ${s.subject}` : modeHint(s.id, mode),
+      // The label is cut to the room there is: the whole subject is here.
+      title: current ? `You are in ${s.name}` + (s.subject ? `: ${s.full || s.subject}` : '') : s.on ? `Go to ${s.name}: ${s.full || s.subject}` : modeHint(s.id, mode),
       onclick: current ? null : s.go,
     }, h('span', { class: 'mb-n' }, String(s.n)), h('span', { class: 'mb-label' }, s.name, s.subject ? h('span', { class: 'mb-subj' }, ': ' + s.subject) : null)));
   });
@@ -438,11 +438,6 @@ export function renderModeBar() {
     const first = firstWaiting();
     kids.push(h('button', { type: 'button', class: 'mb-waiting', title: 'The team waits for your answer. Open the session that asks.',
       onclick: () => { if (first) goWork(first.key); } }, `${waiting} decision${waiting === 1 ? '' : 's'} waiting`));
-  }
-  const money = S.write ? budgetWaiting() : 0;
-  if (money) {
-    kids.push(h('button', { type: 'button', class: 'mb-waiting mb-budget', title: 'A start was refused: it could cost more than the budget has left.',
-      onclick: () => openBudget(pollWaiting) }, `budget reached: ${money} start${money === 1 ? '' : 's'} refused`));
   }
   bar.replaceChildren(...kids);
 }

@@ -181,8 +181,13 @@ func TestDraftRoutes(t *testing.T) {
 			fields[f.Key] = f
 		}
 	}
-	if strings.Join(groups, ",") != "goal,models,team,box,planning,context,limits,decisions" {
+	if strings.Join(groups, ",") != "goal,cost,team,box,planning,context,limits,decisions" {
 		t.Fatalf("groups %v", groups)
+	}
+	for i, g := range st.Groups {
+		if g.Advanced != (i > 1) {
+			t.Errorf("group %s: advanced %v", g.ID, g.Advanced)
+		}
 	}
 	if f := fields["limits.max_model_calls"]; f.Max == nil || *f.Max > ceilSessionCalls {
 		t.Fatalf("calls field %+v", f)
@@ -425,6 +430,7 @@ func TestDraftModelChoices(t *testing.T) {
 	cfg.Root = root
 	cfg.Limits.MaxWallTime = board.Duration(20 * time.Minute)
 	cfg.Planner.Model, cfg.Worker.Model, cfg.Reviewer.Model = "model-a", "model-a", "model-a"
+	cfg.GoalDecider = board.DeciderReviewer // so the reviewer needs a model too
 	draft, err := board.CreateDraft(ctx, w, "g", cfg, store.Session{}, store.Actor{Agent: "chat"})
 	if err != nil {
 		t.Fatal(err)

@@ -54,14 +54,24 @@ type SettingField struct {
 	Locked bool `json:"locked,omitempty"`
 }
 
-// SettingGroup is a group of settings, in form order. Advanced groups hold
-// the less-used settings.
+// SettingGroup is a group of settings, in form order. The groups that are not
+// advanced are what the person should think about: what the session is about
+// (GroupGoal), and what its worst-case cost is worked out from (GroupCost).
+// The advanced ones control what the team may do and how it works, and none
+// of them changes that cost.
 type SettingGroup struct {
 	ID       string         `json:"id"`
 	Label    string         `json:"label"`
+	Note     string         `json:"note,omitempty"` // what the group is for, in one line
 	Advanced bool           `json:"advanced"`
 	Fields   []SettingField `json:"fields"`
 }
+
+// The groups that are not advanced.
+const (
+	GroupGoal = "goal"
+	GroupCost = "cost"
+)
 
 // setting binds a field to the goal and config it reads and writes.
 type setting struct {
@@ -296,24 +306,27 @@ func settingsTable() []struct {
 				c.SetSites(sites)
 				return nil
 			}})
-	models := []setting{
+	// What the worst case of a session is worked out from (the server's
+	// sessionShares and prices), and nothing else.
+	cost := []setting{
 		choiceField("endpoint", "Endpoint", "Where the model calls go. Empty means the default endpoint.", nil,
 			func(c Config) string { return c.Endpoint }, func(c *Config, s string) { c.Endpoint = s }),
 	}
 	for _, r := range roleNames {
 		r := r
-		models = append(models, textField(r+".model", upperFirst(r)+" model", "Empty means the endpoint's default model.", 200,
+		cost = append(cost, textField(r+".model", upperFirst(r)+" model", "Empty means the endpoint's default model.", 200,
 			func(c Config) string { return c.Role(r).Model }, func(c *Config, s string) { roleCfg(c, r).Model = s }))
 	}
+	cost = append(cost, boolField("review", "Reviewer checks the answer",
+		"A reviewer checks the final answer against the success criteria before the goal counts as met. Its calls count against the work calls. "+
+			"With this off no reviewer runs, and its model, context window and output limit count for nothing.",
+		func(c Config) bool { return c.GoalDecider == DeciderReviewer },
+		func(c *Config, on bool) {
+			c.GoalDecider = map[bool]string{true: DeciderReviewer, false: DeciderPlanner}[on]
+		}))
 	team := []setting{
 		intField("workers", "Workers", "How many workers take tasks at once.", "", 1, 8,
 			func(c Config) int { return c.Workers }, func(c *Config, n int) { c.Workers = n }),
-		boolField("review", "Reviewer checks the answer",
-			"A reviewer checks the final answer against the success criteria before the goal counts as met. Its calls count against the work calls.",
-			func(c Config) bool { return c.GoalDecider == DeciderReviewer },
-			func(c *Config, on bool) {
-				c.GoalDecider = map[bool]string{true: DeciderReviewer, false: DeciderPlanner}[on]
-			}),
 		intField("max_concurrent_calls", "Model calls at once", "How many model calls may be in flight at once across the session. A local server usually serves one at a time.", "", 1, 16,
 			func(c Config) int { return c.MaxConcurrentCalls }, func(c *Config, n int) { c.MaxConcurrentCalls = n }),
 	}
@@ -332,6 +345,31 @@ func settingsTable() []struct {
 		intField("limits.max_tasks_per_wake", "New tasks per wake", "The most tasks one planner wake may add (with the round-based wake rules).", "", 1, 50,
 			func(c Config) int { return c.Limits.MaxTasksPerWake }, func(c *Config, n int) { c.Limits.MaxTasksPerWake = n }),
 	}
+	cost = append(cost,
+		intField("limits.max_model_calls", "Work calls", "Work calls: workers and reviewer; the planner's own calls are not counted. "+
+			"The planner divides them among the tasks it adds. Its own calls have a limit of their own (planner calls).", "", 1, 100_000,
+			func(c Config) int { return c.Limits.MaxModelCalls }, func(c *Config, n int) { c.Limits.MaxModelCalls = n }),
+		intField("limits.max_planner_calls", "Planner calls", "The planner's own model calls for one goal, over all its wakes. "+
+			"When they are used up the goal ends, with a closing turn as at any other limit.", "", 1, 100_000,
+			func(c Config) int { return c.Limits.MaxPlannerCalls }, func(c *Config, n int) { c.Limits.MaxPlannerCalls = n }),
+		intField("limits.max_planner_wakes", "Planner wakes", "The most planner runs, the first plan included. "+
+			"It changes the estimate only when it is so low that the planner cannot make all its planner calls.", "", 1, 500,
+			func(c Config) int { return c.Limits.MaxPlannerWakes }, func(c *Config, n int) { c.Limits.MaxPlannerWakes = n }),
+		intField("limits.closing_calls", "Closing calls", "Extra model calls kept for the planner when a limit ends the session, on top of the work calls above: "+
+			"one short closing turn to bring its report up to date (reasoning, findings, progress, planned next steps). 0 turns it off.", "", 0, 100,
+			func(c Config) int { return c.Limits.Closing() }, func(c *Config, n int) { c.Limits.SetClosing(n) }))
+	for _, r := range roleNames {
+		r := r
+		cost = append(cost, intField(r+".context_window", upperFirst(r)+": context window", "The model's context window, in tokens: no call may be larger, and the estimate counts every call as this large. "+
+			"0 means unknown (the policy then keeps everything it can).", "tokens", 0, 2_000_000,
+			func(c Config) int { return c.Role(r).Window }, func(c *Config, n int) { roleCfg(c, r).Window = n }))
+	}
+	for _, r := range roleNames {
+		r := r
+		cost = append(cost, intField(r+".max_tokens", upperFirst(r)+": output limit", "The most tokens one reply may be. A reply cut off here loses its tool call. "+
+			"The estimate counts every reply as this long.", "tokens", 1, 200_000,
+			func(c Config) int { return c.Role(r).MaxTokens }, func(c *Config, n int) { roleCfg(c, r).MaxTokens = n }))
+	}
 	var ctxs []setting
 	for _, r := range roleNames {
 		r := r
@@ -339,30 +377,15 @@ func settingsTable() []struct {
 		ctxs = append(ctxs,
 			choiceField(r+".policy", R+": context policy", "What the "+r+" model is shown of its own conversation as it grows.", policyChoices(),
 				func(c Config) string { return c.Role(r).Policy }, func(c *Config, s string) { roleCfg(c, r).Policy = s }),
-			intField(r+".context_window", R+": context window", "The model's context window, in tokens. 0 means unknown (the policy then keeps everything it can).", "tokens", 0, 2_000_000,
-				func(c Config) int { return c.Role(r).Window }, func(c *Config, n int) { roleCfg(c, r).Window = n }),
 			intField(r+".target_tokens", R+": target", "What the policy aims to keep the view under, in tokens. 0 means its default.", "tokens", 0, 2_000_000,
 				func(c Config) int { return c.Role(r).Target }, func(c *Config, n int) { roleCfg(c, r).Target = n }),
 			intField(r+".mask_keep", R+": tool results kept (mask)", "With the mask policy: how many recent tool results stay whole.", "", 0, 100,
 				func(c Config) int { return c.Role(r).MaskKeep }, func(c *Config, n int) { roleCfg(c, r).MaskKeep = n }),
-			intField(r+".max_tokens", R+": output limit", "The most tokens one reply may be. A reply cut off here loses its tool call.", "tokens", 1, 200_000,
-				func(c Config) int { return c.Role(r).MaxTokens }, func(c *Config, n int) { roleCfg(c, r).MaxTokens = n }),
 		)
 	}
 	limits := []setting{
 		intField("limits.max_tasks", "Tasks", "The most tasks the board may hold.", "", 1, 500,
 			func(c Config) int { return c.Limits.MaxTasks }, func(c *Config, n int) { c.Limits.MaxTasks = n }),
-		intField("limits.max_planner_wakes", "Planner wakes", "The most planner runs, the first plan included.", "", 1, 500,
-			func(c Config) int { return c.Limits.MaxPlannerWakes }, func(c *Config, n int) { c.Limits.MaxPlannerWakes = n }),
-		intField("limits.max_planner_calls", "Planner calls", "The planner's own model calls for one goal, over all its wakes. "+
-			"When they are used up the goal ends, with a closing turn as at any other limit.", "", 1, 100_000,
-			func(c Config) int { return c.Limits.MaxPlannerCalls }, func(c *Config, n int) { c.Limits.MaxPlannerCalls = n }),
-		intField("limits.max_model_calls", "Work calls", "Work calls: workers and reviewer; the planner's own calls are not counted. "+
-			"The planner divides them among the tasks it adds. Its own calls have a limit of their own (planner calls).", "", 1, 100_000,
-			func(c Config) int { return c.Limits.MaxModelCalls }, func(c *Config, n int) { c.Limits.MaxModelCalls = n }),
-		intField("limits.closing_calls", "Closing calls", "Extra model calls kept for the planner when a limit ends the session, on top of the work calls above: "+
-			"one short closing turn to bring its report up to date (reasoning, findings, progress, planned next steps). 0 turns it off.", "", 0, 100,
-			func(c Config) int { return c.Limits.Closing() }, func(c *Config, n int) { c.Limits.SetClosing(n) }),
 		minutesField("limits.max_wall_time_minutes", "Wall time", "The longest the session may run. Time parked waiting for the person is not counted.", 1, 24*60,
 			func(c Config) Duration { return c.Limits.MaxWallTime }, func(c *Config, d Duration) { c.Limits.MaxWallTime = d }),
 		intField("limits.max_attempts", "Attempts per task", "How many times a task may be taken before it is marked failed.", "", 1, 10,
@@ -492,14 +515,14 @@ func settingsTable() []struct {
 			func(c Config) Duration { return c.Escalation.DecisionWait }, func(c *Config, d Duration) { c.Escalation.DecisionWait = d }),
 	}
 	return []grp{
-		{SettingGroup{ID: "goal", Label: "Goal"}, goal},
-		{SettingGroup{ID: "models", Label: "Models"}, models},
-		{SettingGroup{ID: "team", Label: "Team"}, team},
-		{SettingGroup{ID: "box", Label: "Running commands"}, commands},
-		{SettingGroup{ID: "planning", Label: "Planning"}, planning},
+		{SettingGroup{ID: GroupGoal, Label: "Goal"}, goal},
+		{SettingGroup{ID: GroupCost, Label: "Size and cost", Note: "The cost estimate is worked out from these settings: how many calls there may be, how large each may be, and what its model costs."}, cost},
+		{SettingGroup{ID: "team", Label: "Team", Advanced: true}, team},
+		{SettingGroup{ID: "box", Label: "Running commands", Advanced: true}, commands},
+		{SettingGroup{ID: "planning", Label: "Planning", Advanced: true}, planning},
 		{SettingGroup{ID: "context", Label: "Context", Advanced: true}, ctxs},
 		{SettingGroup{ID: "limits", Label: "Limits", Advanced: true}, limits},
-		{SettingGroup{ID: "decisions", Label: "Decisions"}, decisions},
+		{SettingGroup{ID: "decisions", Label: "Decisions", Advanced: true}, decisions},
 	}
 }
 

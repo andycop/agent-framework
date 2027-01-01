@@ -207,7 +207,7 @@ func (s *Server) allowedRoot(root string) (string, error) {
 	roots, _ := s.rootsInEffect(f)
 	if len(roots) == 0 {
 		return "", lockedError{"no root folders are allowed yet: create a corpus folder next to where af serve runs, or " +
-			"restart the viewer with af serve --write --setup and add one in Settings"}
+			"restart the viewer with af serve --write --setup and add one in Server settings"}
 	}
 	outside := lockedError{fmt.Sprintf("that root folder is outside the allowed folders (%s): %s", strings.Join(roots, ", "), setupHint+" or the list")}
 	if strings.IndexByte(root, 0) >= 0 {

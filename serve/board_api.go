@@ -893,9 +893,6 @@ type boardWaitingJSON struct {
 	// all running sessions.
 	Total    int                       `json:"total"`
 	Sessions []boardWaitingSessionJSON `json:"sessions"`
-	// BudgetRequests are the starts refused for want of money that wait for
-	// the person's answer (budget.go), not counted in Total.
-	BudgetRequests []budgetRequest `json:"budget_requests"`
 	// Updated are the sessions, ended ones included, with requests for a
 	// website that more tasks have needed since the person answered. Nobody
 	// waits there, and it is not in Total.
@@ -948,7 +945,7 @@ func (s *Server) handleBoardWaiting(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	out := boardWaitingJSON{Sessions: []boardWaitingSessionJSON{}, BudgetRequests: s.pendingBudget(ctx), Updated: []boardUpdatedJSON{}}
+	out := boardWaitingJSON{Sessions: []boardWaitingSessionJSON{}, Updated: []boardUpdatedJSON{}}
 	for _, id := range slices.Backward(slices.Sorted(maps.Keys(updates))) {
 		if sess, err := db.GetSession(ctx, id); err == nil {
 			out.Updated = append(out.Updated, boardUpdatedJSON{ID: id, Goal: clipRunes(sess.Goal, 300), Requests: updates[id]})
@@ -975,7 +972,7 @@ func (s *Server) handleBoardWaiting(w http.ResponseWriter, r *http.Request) {
 		}
 		return a.ID > b.ID
 	})
-	writeFor(w, r, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleBoardVersion(w http.ResponseWriter, r *http.Request) {

@@ -122,7 +122,7 @@ func (s *settingsStore) load() (settingsFile, error) {
 
 // errKeyInFile refuses to write a settings file that would hold a key.
 var errKeyInFile = errors.New("this settings file holds an API key, and af no longer writes keys to it: put the key in AF_API_KEY " +
-	"(in .env or the environment af serve starts from), then remove the saved key in Settings (setup mode) or delete the api_key line from the file")
+	"(in .env or the environment af serve starts from), then remove the saved key in Server settings (setup mode) or delete the api_key line from the file")
 
 // save writes the file atomically with mode 0600, in a 0700 directory. It
 // never writes a key: keys come from the environment only (AF_API_KEY, and

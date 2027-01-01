@@ -34,12 +34,12 @@ const CHAT_SEL = {
 // In Work the chat has the message (and, for a new conversation, the chat
 // agent's own endpoint and model, and a Folder list, root, when more than
 // one folder is allowed) only: the team's settings belong to the draft
-// session the chat creates, set in its Settings and run from there.
+// session the chat creates, set in its Session settings and run from there.
 const TEAM_FIELDS = new Set(['root', 'workers', 'decomposition', 'success_criteria', 'escalate', 'decision_wait_minutes', 'review', 'planner_model', 'worker_model', 'reviewer_model']);
 function notHere(root, kind, k) {
   if (kind !== 'chat') return 'not on this form';
   if (k === 'root' && root.querySelector('.ch-compose.bare')) return 'not in Work\'s chat now: its Folder list shows only for a new conversation when more than one folder is allowed (with one, that folder is sent by itself); otherwise the draft session\'s Settings hold it';
-  if (TEAM_FIELDS.has(k) && root.querySelector('.ch-compose.bare')) return 'not in Work\'s chat: the team\'s settings belong to the draft session the chat creates (the person sets them in its Settings, then Run); af.write.start({ kind: "chat" }) still carries it';
+  if (TEAM_FIELDS.has(k) && root.querySelector('.ch-compose.bare')) return 'not in Work\'s chat: the team\'s settings belong to the draft session the chat creates (the person sets them in its Session settings, then Run); af.write.start({ kind: "chat" }) still carries it';
   if (k === 'endpoint' || k === 'chat_model' || TEAM_FIELDS.has(k)) return 'not on this form (only a new conversation has it)';
   return 'not on this form';
 }
@@ -99,7 +99,7 @@ const HIDDEN_HINT = {
   fork: { root: ' (it shows in forward mode)', max_turns: ' (it shows in forward mode)' },
 };
 const hiddenNote = (kind, key) => `${key}: set, but hidden on the form now${(HIDDEN_HINT[kind] || {})[key] || ''}`;
-const LOCKED = 'locked on this form (Settings: restart with af serve --write --setup)';
+const LOCKED = 'locked on this form (Server settings: restart with af serve --write --setup)';
 
 const hasOption = (sel, v) => [...sel.options].some((o) => o.value === v);
 const pairText = (p) => `${p.model} on ${p.endpoint}`;

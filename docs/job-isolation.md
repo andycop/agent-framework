@@ -388,9 +388,8 @@ The server takes nothing a job sends on trust. Tests:
   reserved for. With a settings file that cannot be read nothing starts.
 - **Agents.** A caller that says it is an agent (`X-AF-Actor: agent`, which
   window.af sends on every request) is not shown the budget, what a start
-  reserves of it, requests to extend it, or which models have no price
-  (`price_note`, also on sessions, runs and groups), and is refused in other
-  words.
+  may take of it (`advisory`), or which models have no price (`price_note`,
+  also on sessions, runs and groups).
 
 Not on this path:
 
@@ -699,7 +698,7 @@ anything new.
   operations a job can ask for. Each channel, and each agent name, gets 100 rows;
   the rest are counted in one more. The reason says what was asked for, never
   why: a bug or a retry looks the same.
-- **Settings.** A change through the viewer is recorded with who made it, secrets
+- **Server settings.** A change through the viewer is recorded with who made it, secrets
   by name only. A setting that differs from the known state with no such record
   was changed some other way: the file was edited.
 - **The known state.** `./run app up` mounts it at `/app/known`, read-only, so
@@ -734,11 +733,12 @@ is what it could not reach.
 - **A job writes its own records**, so it can report less use than it made: a
   call it records as one token is charged as one token, and a job that records
   none is charged nothing. The server's budgets (calls, tokens, dollars) rest on
-  what the job says. The cap on the gateway's key is the only spending limit such
-  a job cannot get round: set one. The runner also names the role of each of its
+  what the job says, and only advise: they stop no start. The cap on the gateway's
+  key is the only spending limit there is: set one. The runner also names the role of
+  each of its
   runs, so it can have a planner's call charged as a worker's.
-- **"Only the person" is a header.** The routes only a person may use (approving
-  an extension, prices, the budget) refuse a caller that says it is an agent.
+- **"Only the person" is a header.** The routes only a person may use (prices,
+  the budget) refuse a caller that says it is an agent.
   Anything that has the page's token and leaves the header out counts as the
   person. A sandboxed job has neither the token nor a way to the viewer.
 - **A board session's size gate is an estimate** (`board/window.go`): dense text

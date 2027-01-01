@@ -4,7 +4,7 @@
 // planned runs; Start launches it and opens the group's grid, which fills as
 // the runs finish.
 import { h, S, api, apiSend, firstLine, clipText, rowLabel } from './core.js';
-import { dialog, fill, field, errBox, showErr, setJob, pollJob, jobRunning, advanced, noteStart, limitMessage, loadEndpoints } from './write.js';
+import { dialog, fill, field, errBox, showErr, setJob, pollJob, jobRunning, advanced, noteStart, limitMessage, advisor, loadEndpoints } from './write.js';
 import { endpointByName, endpointLabel, modelGroups, modelIds, listNote, pairKey, pairLabel, togglePair, forkRunCount, pairsNeedNames } from './modelpick.js';
 
 const split = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
@@ -162,10 +162,14 @@ export async function openForkForm(run, step) {
     return q;
   }
 
+  // What Start may cost at most, as the server advises.
+  const advice = advisor('/api/launch/preview/fork', () => body(false));
+
   // The planned count, as af fork works it out (forkRunCount): the cross
   // product of the axis lists, the endpoint-and-model pairs being one list,
   // times repeats, plus repeats more for the control.
   function update() {
+    advice.ask();
     rootField.hidden = turnsField.hidden = mode.value !== 'forward';
     adv.setChoices(pairsUI.shownModels());
     let q;
@@ -264,7 +268,7 @@ export async function openForkForm(run, step) {
       h('span', { class: 'fn' }, 'None ticked = the parent\'s policy.')),
     h('fieldset', { class: 'fld' }, h('legend', { class: 'fl' }, 'Models to try, each on an endpoint'), pairsUI.el,
       h('span', { class: 'fn' }, `None chosen = the parent's model (${run.model}) on the default endpoint. Each endpoint is sent only its own key.`
-        + (st.setup ? '' : ' Endpoints are set in Settings; restart with af serve --write --setup to add one.'))),
+        + (st.setup ? '' : ' Endpoints are set in Server settings; restart with af serve --write --setup to add one.'))),
     h('div', { class: 'grid2' },
       field('Temperatures', temps, 'Comma list, e.g. 0, 0.7'),
       field('Target tokens', targets, 'Comma list; 0 = none')),
@@ -279,7 +283,7 @@ export async function openForkForm(run, step) {
       field('Label', label)),
     h('label', { class: 'chk' }, control, 'Also run the parent\'s settings unchanged (control), once per repeat'),
     adv.el,
-    count, preview, err, busy,
+    count, preview, err, busy, advice.el,
     h('div', { class: 'dlg-b' }, h('button', { class: 'btn-ghost', type: 'button', onclick: () => d.close() }, 'Cancel'), previewBtn, submit));
 
   form.addEventListener('input', update);

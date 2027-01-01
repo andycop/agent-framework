@@ -89,10 +89,12 @@ Experiment to Inspect, Inspect to Work. The goal list is on the left
   - Event log (`work-log`): every event, filtered by kind, agent, task, words.
   A row, bar or note opens its summary beside the tab (`work-panel`).
   The sections of Summary open and close, each with a one-line summary:
-  the answer (`work-answer`), settings (`work-settings`; editable in a
-  draft, with `work-run`; its advanced groups, `settings-group` with `n`,
-  start folded, each summing up its values that differ from the defaults,
-  in `af.screen()` `settings_groups`; filling one opens it),
+  the answer (`work-answer`), Session settings (`work-settings`; editable in a
+  draft, with `work-run`: the goal, then "Size and cost", what the size and
+  cost of the session depend on; the other groups, `settings-group` with
+  `n`, are folded under Advanced, each summing up its values that differ
+  from the defaults, in `af.screen()` `settings_groups`; filling or
+  pointing at one opens it),
   the websites the team may read with the pages it asked for, the names it
   looked up, the hosts it checked and the
   connections its commands made (`work-web`,
@@ -295,8 +297,8 @@ in your own chat, and the page shows only what you point at. What works:
   session `seeded` in their state column. In Work, `af.screen()` quotes the
   seeded-from line (target `seeded-from`), counts the carried tasks and
   findings on screen (`carried-task`, `carried-finding`), and lists the
-"Copy with the board" button (`copy-with-board`, in the Settings
-  section's foot, which is folded on a session that has run:
+"Copy with the board" button (`copy-with-board`, in the Session
+  settings section's foot, which is folded on a session that has run:
   `af.view.openSection("settings")` first; carried tasks are in the
   list of work and, with carried findings, in the `board` tab).
 - Follow-on goals: a session can hold several goals on the same board,
@@ -343,7 +345,7 @@ in your own chat, and the page shows only what you point at. What works:
   the mode bar counts them, cols `session|waiting|parked|goal`.
 - `af.session(id, { list: "settings" })`: the session's settings, cols
   `key|value|kind|options|group|label` (a blank value is the default, shown
-  in brackets), with `state`, `editable` (only a draft's) and
+  in brackets; a role's model with no default says `(not set)`), with `state`, `editable` (only a draft's) and
   `copied_from`. Kinds: text, textarea, number, bool, choice, list (one
   item per line) and multi (several of the choices).
 - `af.conversation(id)` also lists the board `sessions` the chat posted
@@ -448,8 +450,8 @@ take numbers, counted from 1 in reading order.
   Timeline `{ target: "timeline-experiments", n }`. Experiment:
   `experiment-head`, `experiment-faces`, `spread-box`,
   `experiment-compare-head`, and on its Compare face the Compare names.
-- Any view: `header-buttons`, `new-run-button`, `settings-button`,
-  `api-button`, `run-list`, `list-switch`.
+- Any view: `header-buttons`, `new-run-button`, `settings-button`
+  (Server settings), `api-button`, `run-list`, `list-switch`.
 - A run (any tab): `run-header`, `banner`, `signpost`, `tabs`,
   `{ target: "tab", tab: "context" }`, `toolbar`, `legend`, `detail-panel`.
 - Timeline: `density-toggle`, `collapse-buttons`, `timeline-fork-point`,
@@ -513,7 +515,8 @@ what is settled and pin what is still an open question (`af.view.propose`).
   ("not listed"), the form's own way, and comes back in `not_listed` so you
   can tell the person; a pair on an endpoint not in effect comes back in
   `not_set`.
-- `settings`: `model`, `models` (a list), `base_url`, `roots` (a list),
+- `settings` (Server settings, for this af serve and every session):
+  `model`, `models` (a list), `base_url`, `roots` (a list),
   `clear_key`, and `endpoints`: the whole list of named endpoints, in order,
   as `{ name, base_url, key_ref, models, model_facts }` (key_ref names the
   environment variable that holds the key, written `env:AF_KEY_<NAME>`; the
@@ -526,12 +529,13 @@ what is settled and pin what is still an open question (`af.view.propose`).
   with the model list. Fields the page locks (outside setup mode, which
   includes the facts) come back in `not_set` with how to unlock them.
 - `api`: the AI / API panel; no fields.
-- `session-settings`: a draft session's settings in Work, by key
+- `session-settings`: a draft's Session settings in Work (that session
+  only), by key
   (`af.session(id, { list: "settings" })` lists the keys, kinds and
   options): for example `{ workers: 3, "planner.model": "m1",
   "escalation.kinds": ["task_failed"], success_criteria: ["..."] }`. The
   option `session` picks the draft (default: the session on screen); Work
-  opens on it with its Settings open. Values are checked against the
+  opens on it with its Session settings open. Values are checked against the
   session's own fields first. The page saves the settings as the person's
   typing would; the answer lists `filled`, `not_set`, and `refused` (each
   `{ field, reason }` the server would not take, also marked on the page)
@@ -544,7 +548,8 @@ what is settled and pin what is still an open question (`af.view.propose`).
   screen, else a new one. Fields, named as the chat send names them:
   `message`, `root`, `endpoint`, `chat_model`, `planner_model`,
   `worker_model`, `reviewer_model` (root, endpoint and models only for a
-  new conversation), `workers`, `decomposition`, and the brief:
+  new conversation; a role's model left out is the endpoint's default, not
+  the chat's), `workers`, `decomposition`, and the brief:
   `success_criteria` (a list of one-line statements), `escalate` (the
   optional kinds that come back to the person; the default kinds always
   do), `decision_wait_minutes` and `review` (true or false: a reviewer
@@ -558,7 +563,7 @@ what is settled and pin what is still an open question (`af.view.propose`).
   and, when more than one folder is allowed, a Folder list (`root`; with
   one folder it is sent by itself). The team's other fields (workers,
   decomposition, the team's models and the brief) are not on it: the chat creates a draft session, whose
-  Settings the person reviews and then runs (Run). openForm reports those
+  Session settings the person reviews and then runs (Run). openForm reports those
   fields in `not_set`; `af.write.start({ kind: "chat" })` still carries
   them to the chat route.
 
@@ -571,18 +576,18 @@ step mode) and, for the fork form, `form_says` (its planned run count). If a
 form is already open it is never replaced: the answer is `busy`. Tell the
 person what you filled and why.
 
-`af.view.submitForm("settings")` saves the open Settings form through the
-form's own Save. af serve checks it as it checks the person's save (keys are
+`af.view.submitForm("settings")` saves the open Server settings form
+through the form's own Save. af serve checks it as it checks the person's save (keys are
 never saved; locked fields need `af serve --write --setup`); a refusal comes
-back as the answer, with af serve's message. It saves Settings only: runs and
-forks start through `af.write` or the person's Start.
+back as the answer, with af serve's message. It saves Server settings only: runs
+and forks start through `af.write` or the person's Start.
 
 ## Write
 
 `af.write` starts and stops runs, forks and chats. Starts work only when the person
 started the viewer with `af serve --write --agent-may-start`, a process flag
 that nothing in the page can set; otherwise `preview`, `start` and `changes`
-return reason `locked` naming the flag. Stopping always works. Settings are
+return reason `locked` naming the flag. Stopping always works. Server settings are
 saved through their form (`af.view.submitForm`).
 
 - `af.write.preview({ kind: "run" | "fork", agent: "your name", ...fields })`:
@@ -679,7 +684,7 @@ message: then it is offered above the chat instead.
 
 A chat turn only talks. When it posts a goal, that creates a draft session
 and starts nothing: no team runs until the draft is run. Read it with
-`af.session(id)` (state `draft`), fill its Settings with
+`af.session(id)` (state `draft`), fill its Session settings with
 `af.view.openForm("session-settings", ...)`, and leave Run to the person
 unless they asked you to use `af.write.run` (which needs
 `--agent-may-start`).
@@ -692,18 +697,17 @@ together with `pairs`. Endpoint names come from `af.endpoints()`. Roots and
 endpoints are limited to the ones the person set.
 
 The server holds every start from the viewer, the page's own forms included,
-to limits: starts per hour and in all; a budget of model calls (3,000) and
-one of input tokens (200,000,000) per af serve process, where each start
+to limits: starts per hour and in all; a cap on running board sessions; and,
+outside setup mode, the ceilings below. It also counts model calls (3,000) and
+input tokens (200,000,000) per af serve process, as advice only: each start
 reserves its worst case (`reserve_calls`, and `reserve_tokens` = those calls
 times the context window asked for, or 200,000 when none) and gets back what
-it did not use once it ends; a cap on running board sessions; and, outside
-setup mode, ceilings: turns, duration, fork runs, target and window at most
+it did not use once it ends. Ceilings: turns, duration, fork runs, target
+and window at most
 200,000 tokens (run fields, fork axes and values a fork would inherit), and
 each policy tuning option at most its default. What a chat reserves for the
 board session it posts stays held (`calls_held`, `input_tokens_held`,
-`held_for`) until that session ends; `af board stop` ends it. A start whose
-reserve does not fit is refused as `busy`: lower the turns, the runs or the
-context window. Every start is
+`held_for`) until that session ends; `af board stop` ends it. Every start is
 printed in af serve's terminal and recorded with its runs as started_by
 `viewer:agent:NAME`, NAME being the agent name you give reduced to letters,
 digits and `. _ -` (self-reported). The person's own starts are `viewer`.

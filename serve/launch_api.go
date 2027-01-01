@@ -106,7 +106,7 @@ func (s *Server) handleLaunchOptions(w http.ResponseWriter, r *http.Request) {
 	rootsProblem := s.containerRootsProblem(f)
 	switch {
 	case rootsProblem != nil:
-		out.RootsHint = rootsProblem.Error() + ". Fix the roots in Settings (setup mode) or in the settings file."
+		out.RootsHint = rootsProblem.Error() + ". Fix the roots in Server settings (setup mode) or in the settings file."
 	case s.inContainer:
 		mount, err := s.corpusMount()
 		if err != nil {
@@ -117,9 +117,9 @@ func (s *Server) handleLaunchOptions(w http.ResponseWriter, r *http.Request) {
 	case s.setup:
 		out.RootsHint = "Setup mode: any existing folder may be used."
 	case len(roots) == 0:
-		out.RootsHint = "No root folders are allowed yet: create a corpus folder where af serve runs, or restart with af serve --write --setup and add one in Settings."
+		out.RootsHint = "No root folders are allowed yet: create a corpus folder where af serve runs, or restart with af serve --write --setup and add one in Server settings."
 		if _, problem := s.defaultRoot(); problem != "" {
-			out.RootsHint = "No root folders are allowed yet: " + problem + ". Fix its owner or permissions, or restart with af serve --write --setup and add a folder in Settings."
+			out.RootsHint = "No root folders are allowed yet: " + problem + ". Fix its owner or permissions, or restart with af serve --write --setup and add a folder in Server settings."
 		}
 	default:
 		out.RootsHint = "Root folders are limited to " + strings.Join(roots, ", ") + " and the folders inside. Restart with af serve --write --setup to change the list."
@@ -387,18 +387,27 @@ func (s *Server) jobEnvAt(name, model string) ([]string, endpoint, error) {
 	}
 	if model == "" {
 		if ep.Default {
-			return nil, endpoint{}, errors.New("no model: choose one, or set a default model in Settings")
+			return nil, endpoint{}, errors.New("no model: choose one, or set a default model in Server settings")
 		}
 		return nil, endpoint{}, fmt.Errorf("no model: choose one of endpoint %s's models", ep.Name)
 	}
 	if err := checkModelName(model); err != nil {
 		return nil, endpoint{}, err
 	}
-	env := append(scrubbedEnv(), envBaseURL+"="+ep.BaseURL, envModel+"="+model)
-	if ep.key != "" {
-		env = append(env, envKey+"="+ep.key)
+	return ep.env(model), ep, nil
+}
+
+// env is scrubbedEnv plus this endpoint's base URL and key, and model as the
+// job's model when there is one.
+func (e endpoint) env(model string) []string {
+	env := append(scrubbedEnv(), envBaseURL+"="+e.BaseURL)
+	if model != "" {
+		env = append(env, envModel+"="+model)
 	}
-	return env, ep, nil
+	if e.key != "" {
+		env = append(env, envKey+"="+e.key)
+	}
+	return env
 }
 
 // forkEnv is af fork's environment: scrubbedEnv, the default model (af fork
@@ -514,6 +523,8 @@ type previewJSON struct {
 	// in its environment, never in the arguments).
 	Endpoints []string `json:"endpoints,omitempty"`
 	PriceNote string   `json:"price_note,omitempty"`
+	// Advisory is what the person is told of the worst case; it stops nothing.
+	Advisory *advisoryJSON `json:"advisory,omitempty"`
 }
 
 // launch checks a start against the limits (limits.go) and starts it,
@@ -542,13 +553,10 @@ func (s *Server) launch(w http.ResponseWriter, r *http.Request, spec LaunchSpec,
 		}
 		cur, ok := s.launcher.Current()
 		writeFor(w, r, http.StatusOK, previewJSON{Preview: true, Command: spec.Subcommand, Args: spec.Args, Clamped: clamped, Set: set, Tokens: c.tokens, USD: usd(c.usd), PriceNote: c.note,
-			Reserve: c.calls, Limits: c.left, Busy: ok && cur.State == "running", MayStart: c.status == 0, Endpoints: spec.Endpoints})
+			Reserve: c.calls, Limits: c.left, Busy: ok && cur.State == "running", MayStart: c.status == 0, Endpoints: spec.Endpoints, Advisory: c.advisory})
 		return
 	}
 	if c.status != 0 {
-		if c.code == codeBudget {
-			c.request = s.requestBudgetLocked(c, spec).ID
-		}
 		writeLimitRefusal(w, c)
 		return
 	}
@@ -568,7 +576,7 @@ func (s *Server) launch(w http.ResponseWriter, r *http.Request, spec LaunchSpec,
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeFor(w, r, http.StatusAccepted, jobOut{Job: s.jobJSONOf(r, info), Clamped: clamped, Set: set, Reserve: c.calls, Tokens: c.tokens, USD: usd(c.usd), PriceNote: c.note})
+	writeFor(w, r, http.StatusAccepted, jobOut{Job: s.jobJSONOf(r, info), Clamped: clamped, Set: set, Reserve: c.calls, Tokens: c.tokens, USD: usd(c.usd), PriceNote: c.note, Advisory: c.advisory})
 }
 
 type jobJSON struct {
@@ -604,6 +612,8 @@ type jobOut struct {
 	// at the fallback rate because they have no price.
 	USD       float64 `json:"reserve_usd"`
 	PriceNote string  `json:"price_note,omitempty"`
+	// Advisory is the worst case beside what was left before this start.
+	Advisory *advisoryJSON `json:"advisory,omitempty"`
 }
 
 func (s *Server) jobJSONOf(r *http.Request, in JobInfo) *jobJSON {

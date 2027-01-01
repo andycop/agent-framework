@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,19 +32,22 @@ import (
 //   - at most maxRunningSessions board sessions running in the database;
 //   - at most maxStartsPerHour and maxStartsTotal starts per process, reset
 //     only by restarting af serve;
-//   - a per-process budget of model calls: each start reserves an upper
+//   - a per-process count of model calls: each start reserves an upper
 //     bound of the calls it may make (reserve.go), and when the job has
 //     ended the reservation is settled against the calls the database
 //     recorded, never more than was reserved. A chat reserves only for its
 //     own turn: the sessions it prepares are drafts, and a draft reserves
 //     for itself when it is run, until it has ended;
-//   - a per-process budget of input tokens, kept the same way: each call is
+//   - a per-process count of input tokens, kept the same way: each call is
 //     reserved at the context window of the model that makes it, as the
 //     person set it, else at ceilTokens. The window a start asks for counts
 //     only for a session, whose runner refuses a larger call;
 //   - a per-process budget in dollars, kept the same way: each call is
 //     reserved at its model's price for the most it can send and ask for
 //     (budget.go, prices.go);
+//     these three are worst-case estimates and only advise: a start over one
+//     goes ahead and says so (budget.go). The cap on the gateway's key is the
+//     firm limit on spending;
 //   - outside --setup, turns, duration, fork run counts, target and
 //     window tokens and the policy tuning options are clamped down to
 //     ceilings, never up;
@@ -110,13 +114,7 @@ type limits struct {
 	held       []sessionHold
 	audit      []auditEntry // the latest maxAudit starts, oldest first
 
-	// Money (budget.go): what is reserved or spent, what the person has
-	// added in how many steps, and the requests to add more.
-	usdTaken   int
-	extended   int
-	extensions int
-	requests   []*budgetRequest
-	requestSeq int
+	usdTaken int // money reserved or spent (budget.go)
 }
 
 // reservation is what is held for the current job until it is settled.
@@ -165,13 +163,17 @@ type auditEntry struct {
 	EndpointNames string `json:"endpoint_names,omitempty"`
 }
 
-// limitsJSON is what is left, for the page, af.write and a 429 body.
+// limitsJSON is what is left, for the page, af.write and a 429 body. Calls and
+// tokens left are never below 0: what goes past them is in CallsOver and
+// TokensOver, and stops nothing.
 type limitsJSON struct {
 	StartsThisHourLeft int `json:"starts_this_hour_left"`
 	StartsLeft         int `json:"starts_left"`
 	CallsLeft          int `json:"calls_left"`
+	CallsOver          int `json:"calls_over,omitempty"`
 	CallsHeld          int `json:"calls_held"`
 	TokensLeft         int `json:"input_tokens_left"`
+	TokensOver         int `json:"input_tokens_over,omitempty"`
 	TokensHeld         int `json:"input_tokens_held"`
 	// HeldFor lists the board sessions a hold waits on: af board stop (or
 	// the page's Stop) ends one and releases what is held for it.
@@ -189,6 +191,7 @@ type limitsJSON struct {
 
 // forAgent is l as an agent is shown it: its allowance, not the budget.
 func (l limitsJSON) forAgent() limitsJSON {
+	l.CallsOver, l.TokensOver = 0, 0
 	l.Budget, l.Resets = nil, "the hourly count rolls over each hour; the rest only when af serve restarts"
 	return l
 }
@@ -384,7 +387,8 @@ func (s *Server) snapshotLocked(running int) limitsJSON {
 	}
 	out := limitsJSON{
 		StartsThisHourLeft: max(maxStartsPerHour-len(recent), 0), StartsLeft: max(maxStartsTotal-s.limits.total, 0),
-		CallsLeft: s.limits.callsLeft, CallsHeld: held, TokensLeft: max(s.limits.tokensLeft, 0), TokensHeld: heldTokens, HeldFor: heldFor,
+		CallsLeft: max(s.limits.callsLeft, 0), CallsOver: max(-s.limits.callsLeft, 0), CallsHeld: held,
+		TokensLeft: max(s.limits.tokensLeft, 0), TokensOver: max(-s.limits.tokensLeft, 0), TokensHeld: heldTokens, HeldFor: heldFor,
 		RunningSessions: running, MaxRunningSessions: maxRunningSessions,
 		Resets: "the hourly count rolls over each hour; the total and the call and token budgets reset only when af serve restarts",
 	}
@@ -403,29 +407,36 @@ type startCheck struct {
 	at           terms    // at these prices
 	unpriced     []string // models with no price, and that in words
 	note         string
-	extension    int // the next extension of the budget, when it is refused for money
 	dry          bool
 	status       int    // 0 when the start may go ahead
 	code, msg    string // the refusal
 	said         string // the refusal as an agent is told it, when that differs
 	left         limitsJSON
-	request      string // the request to extend the budget this start left
+	advisory     *advisoryJSON // for the person: its worst case and what is left
+}
+
+// pricedShares is the model calls a start may make at most, priced, and the
+// models with no price; prices and windows are of one read of the settings.
+func (s *Server) pricedShares(spec LaunchSpec) (shares []Share, none []string, err error) {
+	f, err := s.loadSettings()
+	shares, none = pricesOf(s.settings, f).priceShares(sharesOf(spec, factsTable(s.settings, f)))
+	return shares, none, err
 }
 
 // checkStartLocked applies every rule but the single-job one (the
 // launcher's) to a start. l.mu is held.
 func (s *Server) checkStartLocked(r *http.Request, spec LaunchSpec) startCheck {
-	f, ferr := s.loadSettings() // read once: prices and windows of one file
-	shares, none := pricesOf(s.settings, f).priceShares(sharesOf(spec, factsTable(s.settings, f)))
+	shares, none, ferr := s.pricedShares(spec)
 	c := startCheck{amount: amountOf(shares), at: termsOf(shares), unpriced: none, note: store.PriceNote(none), dry: spec.Subcommand == "fork" && hasArg(spec.Args, "dry-run")}
 	c.actor, c.agent = actorOf(r)
 	if c.dry {
 		c.note, c.unpriced = "", nil
 	}
 	s.settleLocked(r.Context())
-	m := s.moneyLocked()
-	if ferr == nil {
-		ferr = m.unread
+	if m := s.moneyLocked(); ferr != nil || m.unread != nil {
+		ferr = cmp.Or(ferr, m.unread)
+	} else if !c.dry && c.actor != actorAgent {
+		c.advisory = s.advisoryLocked(shares, m)
 	}
 	running, err := s.runningSessions(r.Context())
 	c.left = s.snapshotLocked(running)
@@ -437,7 +448,7 @@ func (s *Server) checkStartLocked(r *http.Request, spec LaunchSpec) startCheck {
 		// A dry run plans and calls no model: only the single-job rule.
 	case ferr != nil:
 		c.status, c.code = http.StatusServiceUnavailable, "settings"
-		c.msg = "the settings file cannot be read, so what this server may spend is not known and nothing is started: " + ferr.Error()
+		c.msg = "the settings file cannot be read, so its endpoints and prices are not known and nothing is started: " + ferr.Error()
 		c.said = "this server's settings cannot be read, so nothing is started: the person must repair them"
 	case err != nil:
 		c.status, c.code, c.msg = http.StatusInternalServerError, "", "cannot count running sessions: "+err.Error()
@@ -450,20 +461,6 @@ func (s *Server) checkStartLocked(r *http.Request, spec LaunchSpec) startCheck {
 	case c.left.StartsLeft == 0:
 		c.status, c.code = http.StatusTooManyRequests, codeLimit
 		c.msg = fmt.Sprintf("this viewer has started %d jobs, the most it may until af serve is restarted", maxStartsTotal)
-	case c.usd > m.left() && c.usd > 0:
-		c.status, c.code, c.extension = http.StatusTooManyRequests, codeBudget, m.next
-		c.msg = budgetRefusal(c.amount, m, c.note)
-		c.said = "this start may use more than this server can start now: lower its calls or context windows, or wait for running work to end"
-	case c.tokens > s.limits.tokensLeft:
-		c.status, c.code = http.StatusTooManyRequests, codeLimit
-		c.msg = fmt.Sprintf("this start may send up to %d input tokens (%s) and the viewer's budget "+
-			"has %d left until af serve is restarted: lower the turns, the runs or a session's context windows", c.tokens, sharesText(shares), max(s.limits.tokensLeft, 0))
-		c.said = fmt.Sprintf("this start may send up to %d input tokens and %d are left: lower the turns, the runs or a session's context windows",
-			c.tokens, max(s.limits.tokensLeft, 0))
-	case c.calls > c.left.CallsLeft:
-		c.status, c.code = http.StatusTooManyRequests, codeLimit
-		c.msg = fmt.Sprintf("this start may make up to %d model calls and the viewer's budget has %d left until af serve is restarted", c.calls, max(c.left.CallsLeft, 0))
-		c.said = fmt.Sprintf("this start may make up to %d model calls and %d are left", c.calls, max(c.left.CallsLeft, 0))
 	}
 	if c.actor == actorAgent {
 		c.left = c.left.forAgent()
@@ -473,12 +470,7 @@ func (s *Server) checkStartLocked(r *http.Request, spec LaunchSpec) startCheck {
 
 func writeLimitRefusal(w http.ResponseWriter, c startCheck) {
 	if c.actor == actorAgent {
-		// That the start was refused, and why, but not where the money
-		// stands nor that there is more to be had: that is for the person.
-		c.msg, c.request = cmpOr(c.said, c.msg), ""
-		if c.code == codeBudget {
-			c.code = codeLimit
-		}
+		c.msg = cmpOr(c.said, c.msg)
 	}
 	body := map[string]any{"error": c.msg, "limits": c.left}
 	if c.code != "" {
@@ -486,9 +478,6 @@ func writeLimitRefusal(w http.ResponseWriter, c startCheck) {
 	}
 	if c.code == "locked" {
 		body["flag"] = AgentMayStartFlag
-	}
-	if c.request != "" {
-		body["request"], body["next_extension_usd"] = c.request, usd(c.extension)
 	}
 	writeJSON(w, c.status, body)
 }
@@ -542,6 +531,9 @@ func (s *Server) audit(e auditEntry) {
 	}
 	line += fmt.Sprintf("; left: %d starts this hour, %d in all, %d model calls, %d input tokens, %.2f dollars",
 		e.Left.StartsThisHourLeft, e.Left.StartsLeft, e.Left.CallsLeft, e.Left.TokensLeft, e.Left.Budget.Left)
+	if over := e.Left.Budget.Over; over > 0 {
+		line += fmt.Sprintf(" (%.2f over the budget, which only advises)", over)
+	}
 	out := s.auditOut
 	if out == nil {
 		out = os.Stderr
@@ -850,8 +842,9 @@ func (s *Server) LimitsBanner() string {
 	s.limits.mu.Lock()
 	base := s.moneyLocked().base
 	s.limits.mu.Unlock()
-	line := fmt.Sprintf("LIMITS: starts from this page are held to %d per hour and %d in all, %d running board sessions, and budgets of "+
-		"%d model calls, %d input tokens and %s by the prices in the settings for this af serve process; each start reserves its worst case (calls, and calls times "+
+	line := fmt.Sprintf("LIMITS: starts from this page are held to %d per hour and %d in all, and %d running board sessions. ADVICE ONLY: budgets of "+
+		"%d model calls, %d input tokens and %s by the prices in the settings for this af serve process; a start over one goes ahead with a "+
+		"warning, so cap the spending on the API key itself. Each start reserves its worst case (calls, and calls times "+
 		"the model's context window or %d tokens) and gets back what it did not use; what a board session reserves is held until it "+
 		"ends.", maxStartsPerHour, maxStartsTotal, maxRunningSessions, callBudget, tokenBudget, dollars(base), ceilTokens)
 	if !s.setup {

@@ -409,7 +409,7 @@ async function more(n) {
 }
 
 // ---------- dialogs on the page ----------
-const DIALOG_NAMES = { dlgLaunch: 'the New run form', dlgSettings: 'Settings', dlgApi: 'the AI / API panel', dlgJob: 'the job window', dlgBudget: 'a window for the person', dlgPerson: 'a window for the person' };
+const DIALOG_NAMES = { dlgLaunch: 'the New run form', dlgSettings: 'Server settings', dlgApi: 'the AI / API panel', dlgJob: 'the job window', dlgPerson: 'a window for the person' };
 function topDialog() {
   const ds = [...document.querySelectorAll('dialog[open]')];
   return ds[ds.length - 1] || null;
@@ -565,7 +565,7 @@ function workState() {
   // A parked session: its banner sits in the session column.
   const park = main && main.querySelector('.bd-park');
   if (park) { w.parked = park.classList.contains('gone') ? 'runner gone' : 'parked'; if (w.state === 'running' || w.state === 'starting') w.state = 'parked'; }
-  const wb = document.querySelector('.mb-waiting:not(.mb-budget)');
+  const wb = document.querySelector('.mb-waiting');
   if (wb && wb.offsetParent !== null) w.waiting_all = wb.textContent.trim();
   // Follow-on goals (work.js goalsSection): each goal's number, state and
   // whether it is the current one; the ready goal's Run button; the box
@@ -605,17 +605,20 @@ function workState() {
     const note = prob.querySelector('.dnote');
     w.data_problem = { head: hd ? hd.textContent.trim() : 'The data cannot be read', fix: fix ? fix.textContent.trim() : '', note: note ? note.textContent.trim() : '' };
   }
-  // The advanced settings groups: folded or open, and what each sums up.
+  // The settings groups under Advanced: folded or open, and what each sums up.
   const adv = set ? [...set.querySelectorAll('details.wk-sgroup.adv')] : [];
   if (adv.length) {
     w.advanced = adv.map((d) => {
       const l = d.querySelector('.wk-sgl');
       const sum = d.querySelector('.wk-sgsum');
-      return { group: d.dataset.group || '', label: l ? l.textContent.trim() : d.dataset.group || '', open: !!d.open, summary: sum ? sum.textContent.trim() : '' };
+      return { group: d.dataset.group || '', label: l ? l.textContent.trim() : d.dataset.group || '', open: shownOpen(d), summary: sum ? sum.textContent.trim() : '' };
     });
   }
   return w;
 }
+
+// shownOpen says whether a <details> is open and nothing around it is folded.
+const shownOpen = (d) => { for (let x = d; x; x = x.parentElement && x.parentElement.closest('details')) if (!x.open) return false; return true; };
 
 function navNow() {
   const g = S.groupId ? groupState() : null;
@@ -1395,6 +1398,7 @@ function resolveTarget(t) {
       return el ? { els: [el] } : { why: `no ${spec.what.replace(/^one /, '')} numbered ${t.n} on screen` };
     }
     case 'item': {
+      if (t.target === 'settings-group') for (const d of document.querySelectorAll('#workPane details.wk-advset')) d.open = true;
       const items = all(spec.q);
       return t.n > items.length ? { why: `there ${items.length === 1 ? 'is 1' : `are ${items.length}`} on screen` } : { els: [items[t.n - 1]] };
     }
@@ -1455,7 +1459,7 @@ const CHAT_FORM_NAME = 'the chat\'s message form';
 // A draft session's settings in Work (work.js), while they can be changed.
 const settingsForm = () => [...document.querySelectorAll('#workPane .wk-settings:not(.ro)')].find(shown) || null;
 const SETTINGS_FORM_NAME = 'the session\'s settings';
-// The Settings section of the session in Work: opened by its own heading
+// The Session settings section in Work: opened by its own heading
 // (a fold, not a submit), its save state, and what a save refused.
 const settingsSection = () => document.querySelector('#workPane .wk-fold[data-sec="settings"]');
 function openSettingsSection() {
@@ -1751,11 +1755,11 @@ async function clear() {
 // changes anything. It opens a form with the opener the form's own module
 // exports and fills it with formfill.js. A run or fork starts only from the
 // person's own Start, or through af.write when af serve allows agent
-// starts; Settings is saved by af.view.submitForm (below). The server
+// starts; Server settings is saved by af.view.submitForm (below). The server
 // decides what a save may contain. (serve/jstest/afscreen.test.mjs checks
 // this section, and formfill.test.mjs fills fake forms and checks nothing
 // is started.)
-const FORM_NAMES = Object.freeze({ run: 'the New run form', fork: 'the fork form', settings: 'Settings', api: 'the AI / API panel' });
+const FORM_NAMES = Object.freeze({ run: 'the New run form', fork: 'the fork form', settings: 'Server settings', api: 'the AI / API panel' });
 
 function formNote(dlg, kind, opts, filled) {
   const body = dlg.querySelector('.dlg-body') || dlg;
@@ -1799,8 +1803,8 @@ async function openSettingsForm(prefill, opts) {
     const r = await showGoal(key, `session ${sid} in Work`, {});
     if (!r.ok) return r;
   }
-  const s0 = await settle(() => settingsSection(), 'the Settings section', () => $('#workPane'));
-  if (!s0.settled) return { ok: false, reason: 'not-found', error: `the Settings section is not on screen: ${s0.reason}` };
+  const s0 = await settle(() => settingsSection(), 'the Session settings section', () => $('#workPane'));
+  if (!s0.settled) return { ok: false, reason: 'not-found', error: `the Session settings section is not on screen: ${s0.reason}` };
   openSettingsSection();
   const s = await settle(() => settingsForm(), SETTINGS_FORM_NAME, settingsForm);
   if (!s.settled) return { ok: false, reason: 'not-found', error: `${SETTINGS_FORM_NAME} are not on screen: ${s.reason}` };
@@ -1924,19 +1928,19 @@ async function openForm(kind, prefill, opts) {
 // ---------- openForm: end ----------
 
 // ---------- submitForm: begin ----------
-// af.view.submitForm("settings") saves the open Settings form through the
-// form's own Save, so the server checks it as it checks the person's save
+// af.view.submitForm("settings") saves the open Server settings form through
+// the form's own Save, so the server checks it as it checks the person's save
 // (keys are never saved; locked fields need setup mode) and its refusal
-// comes back as the answer. Only Settings: a run or fork starts only
+// comes back as the answer. Only Server settings: a run or fork starts only
 // through af.write and the server's --agent-may-start, or the person's own
 // Start.
 async function submitForm(kind) {
   if (kind === 'run' || kind === 'fork') return bad('runs and forks start only through af.write (with af serve --agent-may-start), or from the person\'s own Start');
   if (kind !== 'settings') return bad('kind: "settings"');
   const dlg = document.getElementById('dlgSettings');
-  if (!dlg || !dlg.open) return bad('Settings is not open: af.view.openForm("settings", { ... }) first');
+  if (!dlg || !dlg.open) return bad('Server settings is not open: af.view.openForm("settings", { ... }) first');
   const before = dlg.querySelector('form');
-  if (!before) return fail('busy', 'Settings is still loading');
+  if (!before) return fail('busy', 'Server settings is still loading');
   before.dataset.actor = 'agent'; // the save says who made it
   before.requestSubmit();
   let res = null;
@@ -1953,7 +1957,7 @@ async function submitForm(kind) {
   }, 8000);
   if (!res) return { ok: true, saved: false, settled: false, reason: 'no answer from af serve yet: af.screen() shows the form', state: snapshot() };
   if (res.error) return fail('bad-input', 'af serve did not save: ' + clip(scrubKeys(res.error), 300));
-  logNav('agent', 'form', 'saved Settings');
+  logNav('agent', 'form', 'saved Server settings');
   return { ok: true, saved: true, state: snapshot() };
 }
 // ---------- submitForm: end ----------

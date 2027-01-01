@@ -86,7 +86,7 @@ also counts as running.
 A draft runs only with the settings its reservation was worked out from: while it is
 being started, `PUT .../settings` and `DELETE` answer 409 `busy`.
 
-| | calls | input tokens | fit in one server's call and token budgets |
+| | calls | input tokens | times it fits in one server's call and token budgets |
 |---|---|---|---|
 | default session, windows unknown | 366 | 73.2M | 2 |
 | default session, 32k windows | 366 | 12.0M | 8 (3 may run at once) |
@@ -95,12 +95,12 @@ being started, `PUT .../settings` and `DELETE` answer 409 `busy`.
 | default session, dollars | windows unknown | 32k windows |
 |---|---|---|
 | planner 4 in / 20 out, others 0.10 / 0.50 | $64.82, 1 fits in $100 | $15.65, 6 fit |
-| no price set on the endpoint (10 / 50) | $806.96, refused | $194.89, refused |
+| no price set on the endpoint (10 / 50) | $806.96, over $100 | $194.89, over $100 |
 | all priced 0 | $0 | $0 |
 
 ## Prices
 
-Two model facts per endpoint (Settings, setup mode): `input_price_per_mtok` and
+Two model facts per endpoint (Server settings, setup mode): `input_price_per_mtok` and
 `output_price_per_mtok`, US dollars per million tokens, 0 to 10000, decimals
 allowed, both or neither. 0 is free. A model with no price counts at the highest
 prices set on its endpoint; with none set there, at 10 in and 50 out. A model has
@@ -110,64 +110,112 @@ Jobs are not given prices.
 ## The server's budget in dollars
 
 `budget_usd` in the settings (setup mode, 0 to 1000000, default 100). It counts
-from the start of the af serve process: a restart sets it back and forgets the
-extensions. `GET /api/settings` has `budget` (below) and `saved_budget_usd`; `PUT
+from the start of the af serve process: a restart starts the count again.
+`GET /api/settings` has `budget` (below) and `saved_budget_usd`; `PUT
 /api/settings` takes `budget_usd`. An agent (`X-AF-Actor: agent`) that changes
 the budget or a price gets 403 `person_only`.
 
-The previews and answers of a start carry `reserve_usd`, and `price_note` ("priced
-at the fallback rate: no price set for MODEL") when a model has no price; the note
-is also in the run's config and in the session's event `price_note`. `limits` (in
-`GET /api/launch/changes`, the previews, and with a refusal by a limit) has:
+The budget only advises, and so do the server's counts of model calls (3000) and
+input tokens (200 million): no start is refused for them. The firm limit on money is
+the cap on the gateway's key. The accounting is as above: reserved at the start,
+settled at the end. Starts are still refused (429, `code: "limit"`) for the starts in
+an hour, the starts in all and the board sessions running.
+
+The previews and answers of a start carry `reserve_usd`, `advisory` (below), and
+`price_note` ("priced at the fallback rate: no price set for MODEL") when a model has
+no price; the note is also in the run's config and in the session's event
+`price_note`. `GET /api/budget` answers `{ "budget": {...} }`, and `limits` (in
+`GET /api/launch/changes`, the previews, and with a refusal by a limit) has it too:
 
 ```
-"budget": { "budget_usd": 100, "extended_usd": 20, "extensions": 1,
-  "next_extension_usd": 4, "total_usd": 120, "reserved_usd": 64.8,
-  "spent_usd": 3.1, "left_usd": 52.1, "resets": "..." }
+"budget": { "budget_usd": 100, "reserved_usd": 113.55, "spent_usd": 0,
+  "left_usd": 0, "over_usd": 13.55, "resets": "..." }
 ```
 
-A start that does not fit: 429, `code: "budget_reached"`, the figures in the
-message, `next_extension_usd` and `request` (below).
+Nothing that is left is ever below 0: `left_usd`, `calls_left` and `input_tokens_left`
+stop at 0, and `over_usd`, `calls_over` and `input_tokens_over` (the last two in
+`limits` only when above 0) say how far past it the reserved and the spent go.
 
-When the settings file cannot be read there is no budget: `total_usd` and `left_usd`
-are 0 and a start gets 503, `code: "settings"`. A file that is not there still means
+### Advisory
+
+What a start may take at most, beside what is left without it. It is in the previews
+(`/api/launch/preview/run`, `.../fork`), in the 202 answer of every start (run, fork,
+chat, board session; not a dry run), and in `GET` and `PUT
+/api/board/sessions/{id}/settings` for a draft or a session with a goal ready to run.
+There it is null when there is nothing to run or the settings would be refused;
+`no_estimate` then says why Run would refuse them, and `no_estimate_field` which setting
+is at fault (both left out otherwise, and for an agent).
+
+A role whose model is empty runs on its endpoint's default model, never on another
+role's, and the reservation, the parts below and the form's default all count it at that
+model. `models_by_endpoint` in the settings has each endpoint's default; only the
+default endpoint can have one. A role that would run with neither is refused by Run, and by
+a change of its model or of the endpoint: 400 `{error, field}`, "no model is set for the planner, and this
+server has no default model: choose one in Session settings, Size and cost", with the first
+such role's model as `field`. The reviewer's may be missing while `review` is off.
+
+```
+"advisory": {
+  "over": true,               // more than is left of the dollars, calls or tokens
+  "text": "Worst case about $210.43; $100.00 left of ...",   // all of it in words
+  "estimate_usd": 210.43, "budget_usd": 100, "left_usd": 100, "over_usd": 110.43,
+  "estimate_calls": 366, "calls_left": 3000, "calls_over": 0,
+  "estimate_input_tokens": 73200000, "input_tokens_left": 200000000, "input_tokens_over": 0,
+  "unpriced": [ { "model": "typo-modle", "endpoint": "", "roles": ["planner"],
+    "input_price_per_mtok": 10, "output_price_per_mtok": 50, "input_tokens_per_call": 200000 } ],
+  "parts": [
+    { "part": "planner", "label": "Planner", "note": "60 planner calls and 6 closing calls", "calls": 66,
+      "roles": ["planner"], "priced_roles": ["planner"], "model": "typo-modle", "endpoint": "", "unpriced": true,
+      "input_price_per_mtok": 10, "output_price_per_mtok": 50,
+      "input_tokens_per_call": 200000, "output_tokens_per_call": 4096,
+      "per_call_usd": 2.2048, "estimate_usd": 145.5168 },
+    { "part": "work", "label": "Work", "calls": 300, "roles": ["worker", "reviewer"], "priced_roles": ["reviewer"], ... } ]
+}
+```
+
+`over_usd` is how far past the budget this start would take it, so it includes what
+was over already. `unpriced` ([] for none) are the models with no price, the prices
+they are counted at and the most one call is counted to send. `endpoint` "" is the
+default one; `roles` is [] for a run, a fork or a chat.
+
+`parts` is what the estimate is made of, from the same shares, so `calls` and
+`estimate_usd` of the parts add up to `estimate_calls` and `estimate_usd`. A session has
+`planner` (its calls and the closing turn's) and `work` (the workers' and the
+reviewer's); a run, a fork or a chat has one part, `calls`, with no roles. Every call of a
+part is counted as the dearest that may be made there: `model` with its prices and the
+most it can send and ask for, `per_call_usd` each. `priced_roles` are the roles that model
+belongs to. For `work` it is the dearer of the worker's and the reviewer's. With `review`
+off no reviewer runs, so `roles` is the worker alone and the reviewer's model, window and
+output limit do not count. `note` says in words what the calls are made up of.
+
+What it is worked out from is the settings group `cost` ("Size and cost") of `GET
+/api/board/sessions/{id}/settings`: `endpoint`, `planner.model`, `worker.model`,
+`reviewer.model`, `review`, `limits.max_model_calls`, `limits.max_planner_calls`,
+`limits.max_planner_wakes` (when wakes times the planner's turns is less than its
+calls), `limits.closing_calls`, and each role's `context_window` and `max_tokens`. No
+setting in another group changes it. The groups marked `advanced` are drawn under
+Advanced; `note` of a group, when it has one, says what the group is for.
+
+When the settings file cannot be read no budget, price or endpoint is known: `budget_usd`
+and `left_usd` are 0, there is no `advisory`, and a start gets 503,
+`code: "settings"`. A file that is not there still means
 the defaults.
 
 ### What an agent is shown
 
 A caller that says it is an agent (`X-AF-Actor: agent`; window.af sends it with
-every request) gets none of this. Its refusal is 429 `code: "limit"` in words that
-name no money, `GET /api/budget` is 403 `person_only`, and these fields are left out
+every request) gets none of this. Its start past the budget goes ahead and does not
+say so, `GET /api/budget` is 403 `person_only`, and these fields are left out
 of the previews and answers of a start, `GET /api/launch/changes`,
-`GET /api/launch/job`, `GET /api/board/waiting` and `GET` and `PUT /api/settings`:
-`budget`, `budget_usd`, `saved_budget_usd`, `budget_requests`, `reserve_usd`,
-`reserved_usd`, `price_note`, `request`, `next_extension_usd`. `price_note` is also
+`GET /api/launch/job` and `GET` and `PUT /api/settings`:
+`budget`, `budget_usd`, `saved_budget_usd`, `reserve_usd`, `reserved_usd`,
+`price_note`, `advisory` (null in a session's settings). `calls_over` and
+`input_tokens_over` are left out of its `limits`. `price_note` is also
 left out of the runs, sessions and groups, with a run's config key and a session's
 event of that name. It still sees the
 calls, tokens and starts that are left, and a run's own estimated cost.
 
-### Extensions
-
-A refused start leaves a pending request. The first step is 20% of the budget,
-each next one 20% of the last (100: 20, 4, 0.80). Each needs its own approval. One
-step is added at a time, also when it does not cover the start. The call and token
-budgets grow by the same share. Approving starts nothing: the person runs it
-again. Refusing changes nothing. A request lapses when there is room again or the
-same start is asked again.
-
-- `GET /api/budget`: `{ "budget": {...}, "requests": [ {
-  "id": "B1", "at", "by": "person" | "agent NAME", "kind": "run|fork|chat|board",
-  "for": "the task, message or session", "session", "needs_usd", "short_usd",
-  "extension_usd", "covers": false, "text", "price_note",
-  "state": "pending|approved|refused|lapsed", "answered" } ] }`
-- `POST /api/budget/requests/{id}` with `{"approve": true|false}`: the same answer
-  as GET. 403 `person_only` to an agent, 404 `not_found`, 409 `answered` or
-  `no_extension`. Write mode only.
-- `GET /api/board/waiting` gains `budget_requests`, the pending ones. They are not
-  counted in `total`; the page adds them to its title and mode bar.
-
-Requests, approvals and refusals are lines in the server's audit log. No job
-channel method reaches the budget, and no prompt, wake, tool or tool result
+No job channel method reaches the budget, and no prompt, wake, tool or tool result
 mentions it.
 
 ## Estimated cost

@@ -199,7 +199,7 @@ func (st *settingsStore) endpoints(f settingsFile) []endpoint {
 	if e.BaseURL != "" {
 		ref := "AF_API_KEY"
 		if e.KeySource == sourceFile {
-			ref = "the key saved in Settings"
+			ref = "the key saved in Server settings"
 		}
 		out = append(out, endpoint{Name: defaultEndpointName, BaseURL: e.BaseURL, KeyRef: ref, KeySet: e.Key != "",
 			Models: e.Models, Default: true, key: e.Key})
@@ -254,10 +254,10 @@ func (s *Server) findEndpoint(name string) (endpoint, error) {
 	}
 	if name == defaultEndpointName {
 		if s.setup {
-			return endpoint{}, errors.New("no endpoint: set the base URL in Settings (or AF_BASE_URL before starting af serve), or choose a named endpoint")
+			return endpoint{}, errors.New("no endpoint: set the base URL in Server settings (or AF_BASE_URL before starting af serve), or choose a named endpoint")
 		}
 		return endpoint{}, lockedError{"no endpoint is configured and the environment sets none: choose a named endpoint, or restart the viewer with af serve --write --setup " +
-			"to set the base URL and key in Settings, or set AF_BASE_URL and AF_API_KEY before starting af serve"}
+			"to set the base URL and key in Server settings, or set AF_BASE_URL and AF_API_KEY before starting af serve"}
 	}
 	return endpoint{}, fmt.Errorf("no endpoint named %q (have: %s)", name, endpointNames(eps))
 }

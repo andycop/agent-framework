@@ -44,7 +44,7 @@ globalThis.fetch = async (path, init = {}) => {
   if (path === '/api/session') b = { write: true };
   else if (path === '/api/board/waiting') {
     const x = session().decisions[0];
-    b = { total: 0, sessions: [], budget_requests: [], updated: x.new_since_answer ? [{ id: 'S1', goal: 'g', requests: [{ decision: 'D7', site: x.site, tasks: x.needed_by, new: x.new_since_answer }] }] : [] };
+    b = { total: 0, sessions: [], updated: x.new_since_answer ? [{ id: 'S1', goal: 'g', requests: [{ decision: 'D7', site: x.site, tasks: x.needed_by, new: x.new_since_answer }] }] : [] };
   } else if (path.endsWith('/seen')) {
     if (sv.fail) { status = 409; b = sv.fail; } else { sv.posts.push([path, JSON.parse(init.body)]); sv.seen = JSON.parse(init.body).entries; }
   }

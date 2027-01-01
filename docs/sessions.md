@@ -81,22 +81,29 @@ of the event log.
 
 `af serve` has a budget for everything it starts until it is restarted: `budget_usd`
 in its settings (default 100), counted by the prices per million tokens set for each
-model in Settings.
+model in Server settings.
 
 - A start holds the most it could cost and gives back what it did not use. A job that
   recorded no model call gets all of it back.
 - A model with no price counts at the highest prices set on its endpoint. With none
-  set there, it counts at $10 in and $50 out, and a default board session then does
-  not fit: set the prices first. 0 is free.
-- Giving a model's context window in Settings lowers what a session reserves. An
+  set there, it counts at $10 in and $50 out, and the estimate comes out far too high:
+  set the prices first. 0 is free. The advice names the model, and the roles that use it.
+- Giving a model's context window in Server settings lowers what a session reserves. An
   unknown window counts as 200,000 tokens for every call.
-- A start that does not fit is refused, and the person may add a fifth of the budget,
-  then a fifth of that, and so on.
+- The budget only advises. The worst case is shown beside Run, marked when it is more
+  than is left, and the start goes ahead all the same.
+- A draft's Session settings start with "Size and cost": the settings the worst case is
+  worked out from, with the estimate split into the planner's part and the work's. The
+  settings under Advanced do not change it.
+- A role without a model of its own runs on the endpoint's default model, and is counted at
+  it. A named endpoint has no default: choose a model for each role there. The reviewer's
+  model counts only when a reviewer checks the answer.
 - It is an estimate that trusts what each job records. The firm limit on spending is a
   cap on the endpoint's key, so set one there.
 
-The server also counts starts (20 an hour, 60 in all), running sessions (3), model
-calls (3000) and input tokens (200 million) until it is restarted. None of this holds
+The server also counts model calls (3000) and input tokens (200 million), which advise
+in the same way. What it does refuse is a start over its limits on starts (20 an hour, 60
+in all until it is restarted) and running sessions (3). None of this holds
 for `af board run` from a shell, which has only the session's own limits.
 
 ## Questions for the person

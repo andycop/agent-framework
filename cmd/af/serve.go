@@ -120,7 +120,7 @@ func cmdServe(ctx context.Context, args []string, out io.Writer) error {
 	agentMayStart := fs.Bool(strings.TrimPrefix(serve.AgentMayStartFlag, "--"), false, "with --write: let starts that come from an agent in the page "+
 		"(af.write.*) through, within the server's limits; for this process only, never saved")
 	settingsPath := fs.String("settings", "", "settings file (default: the user config directory's agent-framework/settings.json)")
-	known := fs.String("known", "", "the folder with this instance's known state (af state save), to compare with in Settings; "+
+	known := fs.String("known", "", "the folder with this instance's known state (af state save), to compare with in Server settings; "+
 		"in the app container "+serve.ContainerKnownDir+" when it is there")
 	container := fs.Bool("in-container", false, "run as the server inside the app container (./run app up): --addr is the container's "+
 		"own address and port, published by the engine on the host's 127.0.0.1 under the same port; no peer check (the published "+

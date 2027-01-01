@@ -6,44 +6,34 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/andycop/agent-framework/board"
 	"github.com/andycop/agent-framework/store"
 )
 
-// The money this server may spend: budget_usd in the settings file (setup
-// mode only to change), counted from the start of the process. Every start
-// reserves what it can cost at most and is settled like its calls and tokens
-// (reserve.go).
+// The money this server expects to spend: budget_usd in the settings file
+// (setup mode only to change), counted from the start of the process. Every
+// start reserves what it can cost at most and is settled like its calls and
+// tokens (reserve.go).
 //
-//	GET  /api/budget                 the budget and the requests to extend it
-//	POST /api/budget/requests/{id}   {"approve": true|false}: the person's answer
+//	GET /api/budget   where the budget stands
 //
-// A start refused for want of money leaves a request to extend the budget.
-// Only the person answers one, and only by one step: each step is a fifth of
-// the one before, the first a fifth of the budget, so that running out stays
-// a reason to spend less. The call and token budgets grow by the same share.
+// The budget advises and stops nothing: a start that may cost more than is
+// left goes ahead, and the person is told by how much (advisoryJSON). The
+// firm limit on money is the cap on the gateway's key, outside this program.
 // Nothing here is offered to a job or named to an agent: it is between the
 // server and the person.
 
 func init() {
-	addWriteRoutes(
-		route{"GET /api/budget", (*Server).handleBudget},
-		route{"POST /api/budget/requests/{id}", (*Server).handleBudgetAnswer},
-	)
+	addWriteRoutes(route{"GET /api/budget", (*Server).handleBudget})
 }
 
 const (
 	defaultBudgetUSD = 100
 	maxBudgetUSD     = 1_000_000
-	extensionShare   = 5 // each step is one fifth of the last
-
-	codeBudget       = "budget_reached"
-	maxBudgetRequest = 50 // requests kept, the oldest answered ones dropped first
 )
 
 func checkBudget(v *float64) error {
@@ -53,7 +43,7 @@ func checkBudget(v *float64) error {
 	return nil
 }
 
-// budgetBase is the budget before extensions.
+// budgetBase is the budget in millionths of a dollar.
 func (f settingsFile) budgetBase() int {
 	if f.BudgetUSD == nil {
 		return defaultBudgetUSD * micro
@@ -61,88 +51,39 @@ func (f settingsFile) budgetBase() int {
 	return int(*f.BudgetUSD*micro + 0.5)
 }
 
-// extension is step n (1 is the first) of a budget.
-func extension(base, n int) int {
-	for ; n > 0; n-- {
-		base /= extensionShare
-	}
-	return base
-}
-
-// budgetRequest is a start refused for want of money, and what became of it.
-type budgetRequest struct {
-	ID        string `json:"id"`
-	At        string `json:"at"`
-	By        string `json:"by"`      // "person", or "agent NAME"
-	Kind      string `json:"kind"`    // run, fork, chat or board
-	For       string `json:"for"`     // the task, message or session, clipped
-	Session   string `json:"session"` // the session to run, "" for none
-	PriceNote string `json:"price_note,omitempty"`
-	// Need is what the start may cost at most; Short is how much of that the
-	// budget lacks now, Extension the next step, and Covers whether that step
-	// is enough.
-	Need      float64 `json:"needs_usd"`
-	Short     float64 `json:"short_usd"`
-	Extension float64 `json:"extension_usd"`
-	Covers    bool    `json:"covers"`
-	Text      string  `json:"text"` // the same in a sentence
-	// State: pending, approved, refused, or lapsed (the budget has room for
-	// the start again without it).
-	State    string `json:"state"`
-	Answered string `json:"answered,omitempty"`
-
-	need amount
-}
-
-const (
-	requestPending  = "pending"
-	requestApproved = "approved"
-	requestRefused  = "refused"
-	requestLapsed   = "lapsed"
-)
-
-// budgetJSON is where the money stands, in US dollars.
+// budgetJSON is where the money stands, in US dollars. Left is never below 0:
+// Over is how far what is reserved and spent goes past the budget.
 type budgetJSON struct {
-	Base float64 `json:"budget_usd"`
-	// Extended is what the person has added since the server started, in
-	// Extensions steps; Next is the next step.
-	Extended   float64 `json:"extended_usd"`
-	Extensions int     `json:"extensions"`
-	Next       float64 `json:"next_extension_usd"`
-	Total      float64 `json:"total_usd"`
-	Reserved   float64 `json:"reserved_usd"` // held for work that may still spend it
-	Spent      float64 `json:"spent_usd"`
-	Left       float64 `json:"left_usd"`
-	Resets     string  `json:"resets"`
+	Base     float64 `json:"budget_usd"`
+	Reserved float64 `json:"reserved_usd"` // held for work that may still spend it
+	Spent    float64 `json:"spent_usd"`
+	Left     float64 `json:"left_usd"`
+	Over     float64 `json:"over_usd"`
+	Resets   string  `json:"resets"`
 }
 
 // money is budgetJSON's figures.
 type money struct {
-	base, extended, next, reserved, spent int
-	steps                                 int
-	unread                                error // why the settings cannot be read: then there is nothing to spend
+	base, reserved, spent int
+	unread                error // why the settings cannot be read: then no budget is known
 }
 
-func (m money) total() int { return m.base + m.extended }
-func (m money) left() int  { return m.total() - m.reserved - m.spent }
+// left is what remains, below 0 when more is reserved and spent than the budget.
+func (m money) left() int { return m.base - m.reserved - m.spent }
 
 func (m money) json() budgetJSON {
-	return budgetJSON{Base: usd(m.base), Extended: usd(m.extended), Extensions: m.steps, Next: usd(m.next), Total: usd(m.total()),
-		Reserved: usd(m.reserved), Spent: usd(m.spent), Left: usd(max(m.left(), 0)),
-		Resets: "counted from the start of af serve: a restart sets the budget back and forgets the extensions"}
+	return budgetJSON{Base: usd(m.base), Reserved: usd(m.reserved), Spent: usd(m.spent), Left: usd(max(m.left(), 0)), Over: usd(max(-m.left(), 0)),
+		Resets: "counted from the start of af serve: a restart starts the count again"}
 }
 
 // moneyLocked is where the budget stands. l.mu is held; it is taken before
 // the settings' lock, never after.
 func (s *Server) moneyLocked() money {
-	// A file that is not there has the defaults. One that cannot be read may
-	// say less than those, so until it can be read there is no budget at all.
 	var m money
 	if f, err := s.loadSettings(); err != nil {
 		m.unread = err
 	} else {
-		m = money{base: f.budgetBase(), extended: s.limits.extended, steps: s.limits.extensions}
-		m.next = extension(m.base, m.steps+1)
+		m.base = f.budgetBase()
 	}
 	if p := s.limits.pending; p != nil {
 		m.reserved += p.usd
@@ -162,109 +103,176 @@ func (s *Server) budget(ctx context.Context) budgetJSON {
 	return s.moneyLocked().json()
 }
 
-// budgetRefusal words a start that does not fit.
-func budgetRefusal(need amount, m money, note string) string {
-	msg := fmt.Sprintf("this start may cost up to %s, and this server's budget has %s left: %s in all, %s reserved by running work, %s spent",
-		dollars(need.usd), dollars(max(m.left(), 0)), dollars(m.total()), dollars(m.reserved), dollars(m.spent))
-	if note != "" {
-		msg += ". It is " + note + "; a price is set in Settings, in setup mode"
-	}
-	return msg + ". Lower its calls or context windows, or wait for running work to end"
+// advisoryJSON is what the person is told of a start's worst case, before it
+// (a session's settings, a preview) and in its answer. It never stops one.
+type advisoryJSON struct {
+	// Over: the start may take more than is left of the money, the model
+	// calls or the input tokens this server counts.
+	Over bool   `json:"over"`
+	Text string `json:"text"` // all of this in plain words
+	// Left is before this start and never below 0; OverUSD is how far past
+	// the budget this start's worst case would take it.
+	Estimate float64 `json:"estimate_usd"`
+	Budget   float64 `json:"budget_usd"`
+	Left     float64 `json:"left_usd"`
+	OverUSD  float64 `json:"over_usd"`
+	// The same for the counts of model calls and input tokens.
+	Calls      int `json:"estimate_calls"`
+	CallsLeft  int `json:"calls_left"`
+	CallsOver  int `json:"calls_over"`
+	Tokens     int `json:"estimate_input_tokens"`
+	TokensLeft int `json:"input_tokens_left"`
+	TokensOver int `json:"input_tokens_over"`
+	// Unpriced are the models with no price, which make the estimate high.
+	Unpriced []unpricedJSON `json:"unpriced"`
+	// Parts are what the estimate is made of: they add up to it.
+	Parts []partJSON `json:"parts"`
 }
 
-// startFor says what a start is for, in one line.
-func startFor(spec LaunchSpec) string {
-	t := spec.Task
-	switch {
-	case spec.Session != "":
-		t = "session " + spec.Session
-	case spec.Subcommand == "fork":
-		t = "a fork of run " + argValue(spec.Args, "from")
-	}
-	return clipRunes(strings.Join(strings.Fields(t), " "), 200)
+// partJSON is one part of an estimate: Calls calls, each counted as the
+// dearest that may be made there.
+type partJSON struct {
+	Part  string `json:"part"` // planner or work, of a session; calls for a run, a fork or a chat
+	Label string `json:"label"`
+	Note  string `json:"note"` // what the calls are made up of; "" when there is nothing to say
+	Calls int    `json:"calls"`
+	// PricedRoles are the roles that run on the model that sets the price
+	// (Model), of those that make these calls (Roles); both empty but for a
+	// session.
+	Roles       []string `json:"roles"`
+	PricedRoles []string `json:"priced_roles"`
+	Model       string   `json:"model"`
+	Endpoint    string   `json:"endpoint"` // "" is the default endpoint
+	Unpriced    bool     `json:"unpriced"` // it has no price: these are the dearest that could apply
+	InputPrice  float64  `json:"input_price_per_mtok"`
+	OutputPrice float64  `json:"output_price_per_mtok"`
+	Input       int      `json:"input_tokens_per_call"`
+	Output      int      `json:"output_tokens_per_call"`
+	PerCall     float64  `json:"per_call_usd"`
+	Estimate    float64  `json:"estimate_usd"`
 }
 
-func whoAsks(c startCheck) string {
-	if c.actor != actorAgent {
-		return "person"
-	}
-	return "agent " + cmpOr(c.agent, "unnamed")
-}
-
-// requestBudgetLocked records that a start was refused for want of money. A
-// start asked for again replaces its earlier request. l.mu is held.
-func (s *Server) requestBudgetLocked(c startCheck, spec LaunchSpec) *budgetRequest {
-	s.limits.requestSeq++
-	q := &budgetRequest{ID: "B" + strconv.Itoa(s.limits.requestSeq), At: timeJSON(s.now()), By: whoAsks(c), Kind: spec.Subcommand,
-		For: startFor(spec), Session: spec.Session, PriceNote: c.note, State: requestPending, need: c.amount}
-	keep := s.limits.requests[:0]
-	extra := len(s.limits.requests) + 1 - maxBudgetRequest
-	for _, o := range s.limits.requests {
-		again := o.State == requestPending && o.By == q.By && o.Kind == q.Kind && o.For == q.For
-		if again || extra > 0 {
-			extra--
-			continue
+// partsOf is what amountOf adds up, in dollars.
+func partsOf(shares []Share) []partJSON {
+	out := []partJSON{}
+	for _, x := range shares {
+		k := x.dearest()
+		p := partJSON{Part: "calls", Label: "Model calls", Note: x.Note, Calls: x.Calls, Roles: []string{}, PricedRoles: []string{},
+			Model: k.Model, Endpoint: endpointKey(k.Endpoint), Unpriced: k.unpriced, InputPrice: k.rate.in, OutputPrice: k.rate.out,
+			Input: k.Input, Output: k.Output, PerCall: usd(k.cost()), Estimate: usd(x.cost())}
+		switch k.Role {
+		case board.RolePlanner:
+			p.Part, p.Label = "planner", "Planner"
+		case board.RoleWorker, board.RoleReviewer:
+			p.Part, p.Label = "work", "Work"
 		}
-		keep = append(keep, o)
+		for _, o := range x.Kinds {
+			if o.Role == "" {
+				continue
+			}
+			p.Roles = append(p.Roles, o.Role)
+			if o.Model == k.Model && o.cost() == k.cost() {
+				p.PricedRoles = append(p.PricedRoles, o.Role)
+			}
+		}
+		out = append(out, p)
 	}
-	s.limits.requests = append(keep, q)
-	m := s.moneyLocked()
-	q.update(m)
-	s.auditBudget(q, "requested", m)
-	return q
+	return out
 }
 
-// update brings a pending request's figures up to date.
-func (q *budgetRequest) update(m money) {
-	if q.State != requestPending {
-		return
-	}
-	short := max(q.need.usd-m.left(), 0)
-	if short == 0 {
-		q.State = requestLapsed
-	}
-	q.Need, q.Short, q.Extension, q.Covers = usd(q.need.usd), usd(short), usd(m.next), m.next >= short
-	q.Text = fmt.Sprintf("This start may cost up to %s and the budget has %s left. The next extension is %s", dollars(q.need.usd), dollars(max(m.left(), 0)), dollars(m.next))
-	if q.Covers {
-		q.Text += ", which covers it."
-	} else {
-		q.Text += fmt.Sprintf(", which does not cover it: %s would still be missing.", dollars(short-m.next))
-	}
+// unpricedJSON is a model with no price and what it is counted at.
+type unpricedJSON struct {
+	Model    string   `json:"model"`
+	Endpoint string   `json:"endpoint"` // "" is the default endpoint
+	Roles    []string `json:"roles"`    // of a session; empty for a run, a fork or a chat
+	Input    float64  `json:"input_price_per_mtok"`
+	Output   float64  `json:"output_price_per_mtok"`
+	Tokens   int      `json:"input_tokens_per_call"` // the most one call is counted to send
 }
 
-// requestsLocked is the requests with their figures now, oldest first.
-func (s *Server) requestsLocked(m money, pendingOnly bool) []budgetRequest {
-	out := []budgetRequest{}
-	for _, q := range s.limits.requests {
-		q.update(m)
-		if !pendingOnly || q.State == requestPending {
-			out = append(out, *q)
+// unpricedOf lists the models of priced shares that had no price.
+func unpricedOf(shares []Share) []unpricedJSON {
+	out := []unpricedJSON{}
+	for _, x := range shares {
+		for _, k := range x.Kinds {
+			if !k.unpriced {
+				continue
+			}
+			i := slices.IndexFunc(out, func(u unpricedJSON) bool { return u.Model == k.Model && u.Endpoint == endpointKey(k.Endpoint) })
+			if i < 0 {
+				i = len(out)
+				out = append(out, unpricedJSON{Model: k.Model, Endpoint: endpointKey(k.Endpoint), Roles: []string{}, Input: k.rate.in, Output: k.rate.out})
+			}
+			out[i].Tokens = max(out[i].Tokens, k.Input)
+			if k.Role != "" && !slices.Contains(out[i].Roles, k.Role) {
+				out[i].Roles = append(out[i].Roles, k.Role)
+			}
 		}
 	}
 	return out
 }
 
-// pendingBudget is the requests that wait for the person.
-func (s *Server) pendingBudget(ctx context.Context) []budgetRequest {
-	s.limits.mu.Lock()
-	defer s.limits.mu.Unlock()
-	if len(s.limits.requests) == 0 {
-		return []budgetRequest{}
+// advisoryLocked is the advice on a start that takes these priced shares,
+// given what is left without it; nil when the budget is not known. l.mu is
+// held, and what has ended is settled.
+func (s *Server) advisoryLocked(shares []Share, m money) *advisoryJSON {
+	if m.unread != nil {
+		return nil
 	}
-	s.settleLocked(ctx)
-	return s.requestsLocked(s.moneyLocked(), true)
+	need, calls, tokens := amountOf(shares), s.limits.callsLeft, s.limits.tokensLeft
+	over := func(need, left int) int {
+		if need == 0 {
+			return 0
+		}
+		return max(need-left, 0)
+	}
+	usdOver := over(need.usd, m.left())
+	a := &advisoryJSON{Estimate: usd(need.usd), Budget: usd(m.base), Left: usd(max(m.left(), 0)), OverUSD: usd(usdOver),
+		Calls: need.calls, CallsLeft: max(calls, 0), CallsOver: over(need.calls, calls),
+		Tokens: need.tokens, TokensLeft: max(tokens, 0), TokensOver: over(need.tokens, tokens), Unpriced: unpricedOf(shares), Parts: partsOf(shares)}
+	a.Over = usdOver > 0 || a.CallsOver > 0 || a.TokensOver > 0
+	said := []string{fmt.Sprintf("Worst case about %s; %s left of the %s budget set for this server", dollars(need.usd), dollars(max(m.left(), 0)), dollars(m.base))}
+	if usdOver > 0 {
+		said[0] += fmt.Sprintf(", so up to %s over", dollars(usdOver))
+	}
+	if a.TokensOver > 0 {
+		said = append(said, fmt.Sprintf("It may send up to %s input tokens, %s more than are left of this server's count", grouped(a.Tokens), grouped(a.TokensOver)))
+	}
+	if a.CallsOver > 0 {
+		said = append(said, fmt.Sprintf("It may make up to %s model calls, %s more than are left of this server's count", grouped(a.Calls), grouped(a.CallsOver)))
+	}
+	for _, u := range a.Unpriced {
+		said = append(said, u.text())
+	}
+	a.Text = strings.Join(append(said, "This is advice and stops nothing: your API key's own cap is the real limit"), ". ") + "."
+	return a
 }
 
-// budgetOut is the answer of both routes.
-type budgetOut struct {
-	Budget   budgetJSON      `json:"budget"`
-	Requests []budgetRequest `json:"requests"`
+// text says which model has no price, for which role, and what that does.
+func (u unpricedJSON) text() string {
+	name := strconv.Quote(u.Model)
+	if u.Model == "" {
+		name = "the default model"
+	}
+	if len(u.Roles) > 0 {
+		name += " (" + strings.Join(u.Roles, ", ") + ")"
+	}
+	return fmt.Sprintf("No price is set for %s, so it is counted at the dearest rate here, $%g in and $%g out per million tokens, with up to %s input tokens in each call: "+
+		"check the name, or set its price in Server settings (setup mode)", name, u.Input, u.Output, grouped(u.Tokens))
+}
+
+// grouped writes a count with its thousands apart.
+func grouped(n int) string {
+	d := strconv.Itoa(n)
+	for i := len(d) - 3; i > 0 && d[i-1] != '-'; i -= 3 {
+		d = d[:i] + "," + d[i:]
+	}
+	return d
 }
 
 // moneyKeys are the fields of the start, limits and settings payloads that
-// show the budget, what is reserved of it, or that there is more to be had.
-var moneyKeys = []string{"budget", "budget_usd", "saved_budget_usd", "budget_requests", "reserve_usd", "reserved_usd", "price_note",
-	"request", "next_extension_usd"}
+// show the budget, what is reserved of it, or what a start may take of it.
+var moneyKeys = []string{"budget", "budget_usd", "saved_budget_usd", "reserve_usd", "reserved_usd", "price_note", "advisory"}
 
 // writeFor answers with v, and to a caller that says it is an agent, with v
 // less what is between the server and the person (moneyKeys).
@@ -327,81 +335,15 @@ func withoutMoney(v any) any {
 	return v
 }
 
+// budgetOut is the answer of GET /api/budget.
+type budgetOut struct {
+	Budget budgetJSON `json:"budget"`
+}
+
 func (s *Server) handleBudget(w http.ResponseWriter, r *http.Request) {
 	if fromAgent(r) {
 		writeCode(w, http.StatusForbidden, "person_only", "only the person may see this")
 		return
 	}
-	s.limits.mu.Lock()
-	s.settleLocked(r.Context())
-	m := s.moneyLocked()
-	out := budgetOut{Budget: m.json(), Requests: s.requestsLocked(m, false)}
-	s.limits.mu.Unlock()
-	writeJSON(w, http.StatusOK, out)
-}
-
-// handleBudgetAnswer approves or refuses the next extension, on a request.
-// It starts nothing: the person runs the start again.
-func (s *Server) handleBudgetAnswer(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Approve *bool `json:"approve"`
-	}
-	if !decodeBody(w, r, &body) {
-		return
-	}
-	if fromAgent(r) {
-		writeCode(w, http.StatusForbidden, "person_only", "only the person may answer this")
-		return
-	}
-	if body.Approve == nil {
-		writeField(w, "approve", "say approve: true or false")
-		return
-	}
-	s.limits.mu.Lock()
-	defer s.limits.mu.Unlock()
-	s.settleLocked(r.Context())
-	m := s.moneyLocked()
-	s.requestsLocked(m, false)
-	var q *budgetRequest
-	for _, x := range s.limits.requests {
-		if x.ID == r.PathValue("id") {
-			q = x
-		}
-	}
-	switch {
-	case q == nil:
-		writeCode(w, http.StatusNotFound, "not_found", "no such request")
-		return
-	case q.State != requestPending:
-		writeCode(w, http.StatusConflict, "answered", "request "+q.ID+" is no longer waiting: "+q.State)
-		return
-	case *body.Approve && m.next == 0:
-		writeCode(w, http.StatusConflict, "no_extension", "the budget cannot be extended further")
-		return
-	}
-	q.State, q.Answered = requestRefused, timeJSON(s.now())
-	if *body.Approve {
-		q.State = requestApproved
-		s.limits.extensions++
-		s.limits.extended += m.next
-		s.limits.callsLeft += extension(callBudget, s.limits.extensions)
-		s.limits.tokensLeft += extension(tokenBudget, s.limits.extensions)
-	}
-	m = s.moneyLocked()
-	s.auditBudget(q, q.State, m)
-	writeJSON(w, http.StatusOK, budgetOut{Budget: m.json(), Requests: s.requestsLocked(m, false)})
-}
-
-// auditBudget prints one line for each request, approval and refusal, as
-// audit does for a start.
-func (s *Server) auditBudget(q *budgetRequest, what string, m money) {
-	out := s.auditOut
-	if out == nil {
-		out = os.Stderr
-	}
-	line := fmt.Sprintf("af serve: %s budget extension %s %s by=%s kind=%s", s.now().UTC().Format(time.RFC3339), q.ID, what, strconv.Quote(q.By), q.Kind)
-	if q.Session != "" {
-		line += " session=" + strconv.Quote(q.Session)
-	}
-	fmt.Fprintf(out, "%s needs_usd=%.2f extension_usd=%.2f; budget: %.2f dollars, %.2f left\n", line, q.Need, q.Extension, usd(m.total()), usd(max(m.left(), 0)))
+	writeJSON(w, http.StatusOK, budgetOut{Budget: s.budget(r.Context())})
 }

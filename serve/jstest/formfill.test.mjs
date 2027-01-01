@@ -262,7 +262,7 @@ test('Settings: endpoints, base URL and folders are filled; locked ones are repo
   // Without setup mode the page locks them: reported, not forced.
   const locked = fill(settingsForm(), 'settings', { base_url: 'http://x/v1', roots: ['/a'], model: 'm2' });
   assert.deepEqual(locked.filled, ['model']);
-  assert.match(locked.notSet.join('\n'), /base_url: locked on this form \(Settings: restart with af serve --write --setup\)/);
+  assert.match(locked.notSet.join('\n'), /base_url: locked on this form \(Server settings: restart with af serve --write --setup\)/);
   assert.match(locked.notSet.join('\n'), /roots: locked/);
 });
 

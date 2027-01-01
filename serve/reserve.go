@@ -26,6 +26,7 @@ type Use struct {
 	Input    int
 	Output   int
 	rate     rate // what the model costs, once looked up
+	unpriced bool // it has no price: rate is the dearest that could apply
 }
 
 // cost is the most one such call can cost.
@@ -35,6 +36,7 @@ func (u Use) cost() int { return u.rate.cost(u.Input, u.Output) }
 type Share struct {
 	Calls int
 	Kinds []Use
+	Note  string // what the calls are made up of, for the person
 }
 
 // input is the most one call of the share can send.
@@ -46,14 +48,31 @@ func (x Share) input() int {
 	return n
 }
 
+// dearest is the kind whose calls cost the most, which every call of the share
+// is counted as: the first of them when several cost the same.
+func (x Share) dearest() Use {
+	var most Use
+	for i, k := range x.Kinds {
+		if i == 0 || k.cost() > most.cost() {
+			most = k
+		}
+	}
+	return most
+}
+
+// cost is what the share's calls take at most, in millionths of a dollar.
+func (x Share) cost() int { return times(x.Calls, x.dearest().cost()) }
+
 // amount is how much of the budgets something takes: model calls, input
 // tokens, and money in millionths of a dollar.
 type amount struct {
 	calls, tokens, usd int
 }
 
-// maxAmount is where sums stop: far above any budget, far below overflow.
-const maxAmount = 1 << 60
+// maxAmount is where sums stop: far above any budget, and low enough that all
+// the starts a process may make (maxStartsTotal), each of this much, do not
+// overflow the counts they are taken from.
+const maxAmount = 1 << 56
 
 func addUp(a, b int) int { return min(max(a, 0)+min(max(b, 0), maxAmount), maxAmount) }
 
@@ -85,11 +104,7 @@ func (a amount) left(used amount) amount {
 func amountOf(shares []Share) amount {
 	var a amount
 	for _, x := range shares {
-		most := 0
-		for _, k := range x.Kinds {
-			most = max(most, k.cost())
-		}
-		a = a.plus(amount{calls: x.Calls, tokens: times(x.Calls, x.input()), usd: times(x.Calls, most)})
+		a = a.plus(amount{calls: x.Calls, tokens: times(x.Calls, x.input()), usd: x.cost()})
 	}
 	return a
 }
@@ -126,7 +141,7 @@ func sharesOf(spec LaunchSpec, facts board.FactsTable) []Share {
 				k.Output = x.Kinds[i].Output
 			}
 		}
-		out = append(out, Share{Calls: x.Calls, Kinds: kinds})
+		out = append(out, Share{Calls: x.Calls, Kinds: kinds, Note: x.Note})
 	}
 	return out
 }
@@ -155,10 +170,15 @@ func sharesText(shares []Share) string {
 }
 
 // sessionShares is the most one goal of a session can spend, from its
-// settings: the work calls, each by a worker or the reviewer, and the
+// settings: the work calls, each by a worker or the reviewer, if it has one, and the
 // planner's own calls with those of its closing turn. All of them are hard
 // limits in the runner's gate, which also refuses a call larger than the
-// role's window (board/window.go).
+// role's window (board/window.go). The settings it and the prices are read
+// from are the form's group board.GroupCost: a setting that comes to count
+// here belongs there.
+//
+// c names the model each role runs on (board.Config.WithModels). Without a
+// review no reviewer runs, so it is no part of the work.
 func sessionShares(c board.Config, facts board.FactsTable, ceiling int) []Share {
 	use := func(role string) Use {
 		w := c.Role(role).Window
@@ -172,9 +192,21 @@ func sessionShares(c board.Config, facts board.FactsTable, ceiling int) []Share 
 		// A policy's own calls may ask for a little more than the role's.
 		return Use{Role: role, Endpoint: c.Endpoint, Model: c.Role(role).Model, Input: w, Output: max(c.Role(role).MaxTokens, policy.DefaultSummariseMaxTokens)}
 	}
+	calls, closing := board.PlannerCallLimit(c), c.Limits.Closing()
+	planner := fmt.Sprintf("%s planner calls", grouped(calls))
+	if calls < c.Limits.MaxPlannerCalls {
+		planner += fmt.Sprintf(" (all that %d planner wakes of at most %d turns allow)", c.Limits.MaxPlannerWakes, c.Planner.MaxTurns)
+	}
+	if closing > 0 {
+		planner += fmt.Sprintf(" and %s closing calls", grouped(closing))
+	}
+	work, note := []Use{use(board.RoleWorker)}, "workers only: no reviewer checks the answer"
+	if slices.Contains(c.CallingRoles(), board.RoleReviewer) {
+		work, note = append(work, use(board.RoleReviewer)), "each counted at the dearer of the worker's and the reviewer's model"
+	}
 	return []Share{
-		{Calls: board.PlannerCallLimit(c) + c.Limits.Closing(), Kinds: []Use{use(board.RolePlanner)}},
-		{Calls: c.Limits.MaxModelCalls, Kinds: []Use{use(board.RoleWorker), use(board.RoleReviewer)}},
+		{Calls: calls + closing, Kinds: []Use{use(board.RolePlanner)}, Note: planner},
+		{Calls: c.Limits.MaxModelCalls, Kinds: work, Note: note},
 	}
 }
 

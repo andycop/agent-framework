@@ -8,7 +8,7 @@
 //   The panel  the selected session in tabs (worktabs.js): Summary,
 //              Activity, Board and Event log. This file draws what is the
 //              session's own: its head, and in Summary the answer or its
-//              goals, Settings (a form while it is a draft, with Run),
+//              goals, Session settings (a form while it is a draft, with Run),
 //              Websites, Commands, Who is doing what, Give a direction and
 //              Brief, as sections that open and close. Which are open is
 //              remembered per section and per state of a session (draft,
@@ -18,14 +18,14 @@
 // run: its calls, context and cost. Everything shown is model output or task
 // text: placed with textContent (h()), the answer and replies through md.js,
 // which builds nodes from text and never parses HTML.
-import { $, h, S, api, apiSend, enc, whenFull, when, dur, firstLine, clipText, workText, costText, costTitle } from './core.js';
+import { $, h, S, api, apiSend, enc, whenFull, when, dur, firstLine, clipText, workText, costText, costTitle, usdText } from './core.js';
 import { goalByKey, goInspect, goWork, outcomeWords, outcomeClass, endingWords, loadGoals, renderModeBar } from './modes.js';
 import { mountChat, unmountChat, chatInfo } from './chat.js';
 import { briefView, directionsView, criteriaView, stopControls, parkView } from './board.js';
 import { mdNodes } from './md.js';
 import { webText, webView, lookupWords, checkWords, updateLine, updatesView } from './web.js';
 import { commandsText, commandsView } from './box.js';
-import { limitMessage, refusedButton } from './write.js';
+import { limitMessage, adviceNote, refusedButton } from './write.js';
 import { V, go, openAsk } from './workstate.js';
 import { drawSession, tick } from './worktabs.js';
 import { swap } from './ui.js';
@@ -85,7 +85,7 @@ export async function pollWaiting() {
     const by = new Map((res.sessions || []).map((x) => [x.id, x]));
     const sig = JSON.stringify(res);
     WAIT.updated = new Map((res.updated || []).map((x) => [x.id, x.requests || []]));
-    WAIT.data = { total: res.total || 0, sessions: res.sessions || [], by, budget: (res.budget_requests || []).length };
+    WAIT.data = { total: res.total || 0, sessions: res.sessions || [], by };
     if (sig !== WAIT.sig) { WAIT.sig = sig; renderWaiting(); renderModeBar(); }
   } catch (e) {
     if (e.status === 404 || e.status === 405) { WAIT.missing = true; WAIT.data = null; }
@@ -127,10 +127,6 @@ export function waitingTotal() {
   if (WAIT.data) return WAIT.data.total;
   return (S.goals || []).reduce((n, g) => n + waitOf(g).waiting, 0);
 }
-
-// budgetWaiting is the count of starts refused for want of money that wait
-// for the person (write.js openBudget).
-export const budgetWaiting = () => (WAIT.data && WAIT.data.budget) || 0;
 
 // firstWaiting is the goal of the session that waits most for the person
 // (the waiting route lists them most waiting first), or null.
@@ -460,6 +456,7 @@ function headOf(g, d) {
   const gs = goalsOf(d);
   const ready = !draft && S.write && d.session.state === 'ready' && gs ? gs.find((x) => x.state === 'ready') : null;
   const gst = ready ? goalSt(ready.n) : null;
+  if (S.write && (draft || ready)) loadSettings(d.session.id); // for its advice
   // In tabs the goal is one line, with its whole text on request.
   const text = (gs && gs[0] && gs[0].text) || g.title, whole = V.det.get('goaltext');
   return [draft ? h('h1', { class: 'wk-title', title: g.title }, g.title)
@@ -471,6 +468,7 @@ function headOf(g, d) {
       : ready ? h('button', { type: 'button', class: 'btn-primary wk-run head', data: { runGoal: ready.n }, disabled: goalBusy(gst), title: `Start the team on goal ${ready.n}, on this board`, onclick: () => runGoal(d, ready) }, goalBusy(gst) === 'run' ? 'Starting...' : `Run goal ${ready.n}`)
         : stop ? h('div', { class: 'wk-stop' }, stop) : null,
     canAddGoal(g, d) && !(W.add && W.add.sid === d.session.id && W.add.open) ? h('button', { type: 'button', class: 'linkbtn wk-gadd-head', title: 'Give this session another goal, worked on the same board', onclick: () => openAddGoal() }, 'Add a follow-on goal') : null),
+    S.write && (draft || ready) ? adviceNote(adviceOf(d)) : null,
     W.err ? h('div', { class: 'derr' }, W.err) : null];
 }
 
@@ -930,7 +928,8 @@ async function removeGoal(d, x) {
 // started, with Copy to a new draft.
 function settingsState(sid) {
   if (!W.set || W.set.sid !== sid) {
-    W.set = { sid, data: null, err: null, missing: false, loading: false, values: {}, dirty: new Set(), touched: new Set(), fieldErr: {}, saving: false, saveErr: null, savedAt: 0, timer: null, running: false, runErr: null, copying: false };
+    W.set = { sid, data: null, err: null, missing: false, loading: false, values: {}, dirty: new Set(), touched: new Set(), fieldErr: {}, saving: false, saveErr: null, savedAt: 0, timer: null, running: false, runErr: null, copying: false,
+      estOld: false }; // the estimate is of the settings before a change not saved yet
   }
   return W.set;
 }
@@ -944,7 +943,7 @@ async function loadSettings(sid) {
   try {
     const res = await api(`/api/board/sessions/${enc(sid)}/settings`);
     if (W.set !== st) return;
-    st.data = res; st.values = { ...(res.settings || {}) }; st.err = null;
+    st.data = res; st.values = { ...(res.settings || {}) }; st.err = null; st.advisedAt = Date.now();
   } catch (e) {
     if (W.set !== st) return;
     if (e.status === 404 || e.status === 405) st.missing = true; else { st.err = e.message; st.failedAt = Date.now(); }
@@ -953,20 +952,41 @@ async function loadSettings(sid) {
   draw();
 }
 
+// adviceOf is what the server says running the session may cost at most, with
+// the settings it has now: advice, shown beside Run, which it never stops.
+const adviceOf = (d) => (W.set && W.set.sid === d.session.id && W.set.data && W.set.data.advisory) || null;
+
+// refreshAdvice asks for it again while the session waits to be run: what is
+// left changes as other work ends. Only the advice is taken from the answer.
+async function refreshAdvice(d) {
+  const st = W.set, was = st && st.data;
+  if (!S.write || !was || st.sid !== d.session.id || !(was.editable || d.session.state === 'ready')) return;
+  if (st.asking || st.saving || st.dirty.size || Date.now() - st.advisedAt < (was.advisory ? 15000 : 5000)) return;
+  st.asking = true;
+  try {
+    const now = (await api(`/api/board/sessions/${enc(st.sid)}/settings`)).advisory || null;
+    if (W.set === st && st.data === was && JSON.stringify(now) !== JSON.stringify(was.advisory || null)) { was.advisory = now; draw(); }
+  } catch (e) { /* asked again later */ }
+  st.advisedAt = Date.now(); st.asking = false;
+}
+
 function settingsSection(g, d, kind) {
   const draft = kind === 'draft';
   const st = settingsState(d.session.id);
   const summary = draft ? 'a draft: review these, then Run' : [settingsSummary(d.session.config || {}), workText(d.work_budget)].filter(Boolean).join('; ');
   const open = secOpen(kind, 'settings', draft);
   if (open) loadSettings(d.session.id);
-  return fold('settings', 'Settings', summary, open, () => {
+  return fold('settings', 'Session settings', summary, open, () => {
     if (st.err) return [h('div', { class: 'derr' }, 'The settings could not be read: ' + st.err)];
     if (st.missing) return [h('div', { class: 'dnote' }, 'This server does not offer the settings form yet; these are the settings the session recorded.'), configFields(d)];
     if (!st.data) return [h('div', { class: 'dnote' }, 'Loading the settings...')];
     // The server says whether the settings may change (only while a draft).
     const editable = S.write && (typeof st.data.editable === 'boolean' ? st.data.editable : draft);
-    const rank = (gr) => { const i = ORDER.indexOf(String(gr.id || gr.label || '').toLowerCase()); return i < 0 ? ORDER.length : i; };
-    const groups = [...(st.data.groups || [])].sort((a, b) => rank(a) - rank(b)).map((gr) => settingsGroup(gr, st, editable));
+    // The server says which groups there are, in what order, and which of
+    // them are advanced (board/settings.go).
+    const all = st.data.groups || [], more = all.filter((gr) => gr.advanced);
+    const groups = [h('div', { class: 'dnote wk-setscope' }, 'This session only.' + (S.write ? ' The endpoints, models, prices and folders to choose from are in Server settings, at the top right.' : '')),
+      all.filter((gr) => !gr.advanced).map((gr) => settingsGroup(gr, st, editable)), more.length ? advancedSettings(more, st, editable) : null];
     const foot = editable
       ? h('div', { class: 'wk-setfoot' },
         h('span', { class: 'wk-savest', role: 'status' }, st.saving ? 'Saving...' : st.saveErr ? '' : st.savedAt ? 'Saved' : 'Changes are saved as you make them'),
@@ -980,7 +1000,9 @@ function settingsSection(g, d, kind) {
             h('button', { type: 'button', class: 'btn-danger wk-delete', onclick: () => { st.delArm = false; deleteDraft(d); } }, 'Yes, delete'),
             h('button', { type: 'button', class: 'btn-ghost', onclick: () => { st.delArm = false; draw(); } }, 'Keep it'))
           : h('button', { type: 'button', class: 'linkbtn wk-delete', onclick: () => { st.delArm = true; draw(); } }, 'Delete draft'),
-        runButton(d, 'foot'))
+        h('span', { class: 'wk-runwrap' }, adviceOf(d) ? h('span', { class: 'start-worst' + (adviceOf(d).over ? ' over' : ''), title: adviceOf(d).text },
+          `worst case about ${usdText(adviceOf(d).estimate_usd)}${adviceOf(d).over ? ', over the budget' : ''}`) : null,
+        runButton(d, 'foot')))
       : h('div', { class: 'wk-setfoot' }, h('span', { class: 'dnote' }, draft ? (S.write ? 'This draft cannot be changed.' : 'Read-only viewer.')
         : 'The session has started, so its settings are fixed. A copy starts as a new draft you can change and run: a plain copy starts with an empty board; a copy with the board starts with what this session has found so far, in the same folder. This session is not changed either way.'),
         h('span', { class: 'spacer' }),
@@ -1006,7 +1028,57 @@ function settingsSummary(cfg) {
   return parts.join(', ');
 }
 
-const ORDER = ['goal', 'models', 'team', 'box', 'planning', 'context', 'limits', 'decisions'];
+// advancedSettings holds the groups that do not move the estimate, folded.
+function advancedSettings(groups, st, editable) {
+  const all = { fields: groups.flatMap((gr) => gr.fields || []) };
+  const bad = all.fields.some((f) => st.fieldErr[f.key]);
+  return h('details', { class: 'wk-advset', open: bad || W.open.has('setadv') || undefined,
+    ontoggle: (e) => { if (e.target.open) W.open.add('setadv'); else W.open.delete('setadv'); } },
+  h('summary', null, h('span', { class: 'wk-advl' }, 'Advanced'), h('span', { class: 'wk-advsum', title: groupSummary(all, st, 0) }, groupSummary(all, st, 160))),
+  h('div', { class: 'dnote' }, 'These settings control what the team may do and how it works. None of them changes the cost estimate.'),
+  groups.map((gr) => settingsGroup(gr, st, editable)));
+}
+
+// ---------- the estimate ----------
+// What the settings of the group "cost" come to: the server's worst case
+// (advisory in the settings), in the parts it adds up (advisory.parts). None
+// of it is worked out here. It comes back with each save; until then the
+// figures are marked as those of the settings before the change.
+const COST = 'cost';
+const costKeys = (st) => ((st.data.groups || []).find((gr) => gr.id === COST) || { fields: [] }).fields.map((f) => f.key);
+const estimateState = (st) => (!st.estOld ? '' : st.saveErr ? 'before your last change, which was not saved' : 'working it out again...');
+function markEstimate(st, key) {
+  if (!costKeys(st).includes(key)) return;
+  st.estOld = true;
+  const el = $('#workPane .wk-est'), at = el && el.querySelector('.wk-est-st');
+  if (at) { el.classList.add('old'); at.textContent = estimateState(st); }
+}
+// refusedWhy names the setting at fault as the form does.
+function refusedWhy(st) {
+  const f = (st.data.groups || []).flatMap((gr) => (gr.fields || []).map((x) => [gr, x])).find(([, x]) => x.key === st.data.no_estimate_field);
+  return (f ? `${f[1].label}${f[0].advanced ? ' (under Advanced, ' + f[0].label + ')' : ''}: ` : '') + st.data.no_estimate;
+}
+// One call is often cents: enough digits that calls times it is the total.
+const callUsd = (n) => (n > 0 && n < 1 ? '$' + n.toFixed(4) : usdText(n));
+const rolesText = (roles) => roles.join(' and ');
+function estimateView(st) {
+  const a = st.data.advisory;
+  if (!a) return h('div', { class: 'wk-est none' }, h('div', { class: 'dnote' }, st.data.no_estimate ? `No estimate, because Run would be refused: ${refusedWhy(st)}` : 'No estimate: the server gave none.'), h('span', { class: 'wk-est-st' }, estimateState(st)));
+  const row = (p) => h('tr', { data: { part: p.part } },
+    h('th', { scope: 'row' }, p.label, p.note ? h('div', { class: 'fn' }, p.note) : null),
+    h('td', null, thousands(p.calls)),
+    h('td', null, callUsd(p.per_call_usd), h('div', { class: 'fn' }, `${thousands(p.input_tokens_per_call)} tokens in, ${thousands(p.output_tokens_per_call)} out`)),
+    h('td', null, p.model || 'the default model', p.roles.length > 1 ? ` (${rolesText(p.priced_roles)})` : null,
+      h('div', { class: 'fn' + (p.unpriced ? ' warn' : '') }, `${p.unpriced ? 'no price set, counted at ' : ''}$${p.input_price_per_mtok} in, $${p.output_price_per_mtok} out per million`)),
+    h('td', { class: 'wk-est-usd' }, usdText(p.estimate_usd)));
+  return h('div', { class: 'wk-est' + (a.over ? ' over' : '') + (st.estOld ? ' old' : '') },
+    h('div', { class: 'wk-est-h' }, h('b', null, `Worst case about ${usdText(a.estimate_usd)}`), h('span', { class: 'wk-est-st', role: 'status' }, estimateState(st))),
+    h('div', { class: 'fn' }, 'What it comes to if every call is made and every call is as large as it may be. It advises and stops nothing.'),
+    (a.parts || []).length ? h('table', { class: 'wk-est-t' },
+      h('thead', null, h('tr', null, ['Part', 'Calls', 'Each call, at most', 'Counted at', 'Comes to'].map((x) => h('th', { scope: 'col' }, x)))),
+      h('tbody', null, a.parts.map(row))) : null);
+}
+
 function settingsGroup(gr, st, editable) {
   const fields = (gr.fields || []).map((f) => settingField(f, st, editable));
   const label = gr.label || gr.id;
@@ -1018,7 +1090,9 @@ function settingsGroup(gr, st, editable) {
     h('summary', null, h('span', { class: 'wk-sgl' }, label), h('span', { class: 'wk-sgsum', title: groupSummary(gr, st, 0) }, groupSummary(gr, st, 160))),
     h('div', { class: 'wk-sfields' }, fields));
   }
-  return h('fieldset', { class: 'wk-sgroup', data: { group: gr.id } }, h('legend', null, label), h('div', { class: 'wk-sfields' }, fields));
+  return h('fieldset', { class: 'wk-sgroup', data: { group: gr.id } }, h('legend', null, label), gr.note ? h('div', { class: 'dnote' }, gr.note) : null,
+    // A session that has run has no estimate to show: only its settings.
+    gr.id === COST && (editable || st.data.advisory) ? estimateView(st) : null, h('div', { class: 'wk-sfields' }, fields));
 }
 
 // factNote: a value filled from the model's facts says so, until the person
@@ -1076,6 +1150,7 @@ function refillModels(st) {
     delete st.fieldErr[k];
   }
   st.dirty.add('endpoint');
+  markEstimate(st, 'endpoint');
   scheduleSave(st);
   draw();
 }
@@ -1103,7 +1178,7 @@ function settingField(f, st, editable) {
       h('span', { class: 'fl' }, f.label || f.key, h('span', { class: 'wk-lock' }, ' (fixed)')), h('span', { class: 'wk-bv' }, shownValue(f, v)),
       f.help ? h('span', { class: 'fn' }, f.help) : h('span', { class: 'fn' }, 'This setting cannot be changed on this draft.'), err ? h('span', { class: 'derr' }, err) : null);
   }
-  const set = (x) => { st.values[f.key] = x; st.dirty.add(f.key); st.touched.add(f.key); delete st.fieldErr[f.key]; scheduleSave(st); };
+  const set = (x) => { st.values[f.key] = x; st.dirty.add(f.key); st.touched.add(f.key); delete st.fieldErr[f.key]; markEstimate(st, f.key); scheduleSave(st); };
   const k = 'set-' + f.key;
   let input;
   const ml = modelList(f, st);
@@ -1111,7 +1186,7 @@ function settingField(f, st, editable) {
     // The endpoint's models; empty means its default; a stored value it
     // does not list stays, marked (saving it is refused, with the field).
     const cur = v == null ? '' : String(v);
-    const opts = [h('option', { value: '', selected: cur === '' }, ml.def ? `default (${ml.def})` : 'Choose a model...')];
+    const opts = [h('option', { value: '', selected: cur === '' }, ml.def ? `default (${ml.def})` : 'not set: choose a model')];
     if (cur && !ml.models.includes(cur)) opts.push(h('option', { value: cur, selected: true }, `${cur} (not listed)`));
     for (const m of ml.models) opts.push(h('option', { value: m, selected: m === cur }, m === ml.def ? `${m} (the endpoint's default)` : m));
     input = h('select', { 'data-k': k, onchange: (e) => set(e.target.value) }, opts);
@@ -1120,7 +1195,7 @@ function settingField(f, st, editable) {
   }
   if (ml) {
     // The endpoint lists no models: any plain model name.
-    input = h('input', { type: 'text', 'data-k': k, placeholder: ml.def ? `default (${ml.def})` : 'a model name', oninput: (e) => set(e.target.value) });
+    input = h('input', { type: 'text', 'data-k': k, placeholder: ml.def ? `default (${ml.def})` : 'not set: type a model name', oninput: (e) => set(e.target.value) });
     input.value = v == null ? '' : String(v);
     return h('label', { class: 'fld wk-sf' + (err ? ' bad' : ''), data: { setting: f.key } },
       h('span', { class: 'fl' }, f.label || f.key), input, help, err ? h('span', { class: 'derr' }, err) : null);
@@ -1181,7 +1256,7 @@ async function saveSettings(st) {
   try {
     const res = await apiSend('PUT', `/api/board/sessions/${enc(st.sid)}/settings`, body);
     if (res && res.settings) {
-      st.data = res;
+      st.data = res; st.advisedAt = Date.now(); st.estOld = costKeys(st).some((k) => st.dirty.has(k));
       for (const [k, v] of Object.entries(res.settings)) if (!st.dirty.has(k)) st.values[k] = v;
     }
     st.savedAt = Date.now();
@@ -1549,7 +1624,7 @@ S.onChatStarted = async (run, from) => {
 // renderWaiting shows the count of decisions waiting on the person in the
 // browser tab's title (the mode bar shows it too, modes.js).
 export function renderWaiting() {
-  const n = waitingTotal() + budgetWaiting();
+  const n = waitingTotal();
   const base = document.title.replace(/^\(\d+ waiting\) /, '');
   document.title = n ? `(${n} waiting) ${base}` : base;
   if ($('#workPane') && S.mode === 'work' && !S.groupId) renderSessions();
@@ -1559,6 +1634,7 @@ setInterval(() => {
   const pane = $('#workPane');
   if (!pane || S.mode !== 'work' || S.groupId || pane.hidden) return;
   refresh();
+  if (W.sess) refreshAdvice(W.sess);
   // Running sessions show how long agents have been on their tasks: only
   // the agents' list and what else says a time are redrawn.
   if (W.sess && !W.sess.ended) {

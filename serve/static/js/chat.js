@@ -9,7 +9,7 @@
 import { $, h, S, registerTab, api, apiSend, session, enc, when, whenFull, dur, firstLine, clipText } from './core.js';
 import { navigateRun } from './runs.js';
 import { showSession, ESCALATION_TEXT } from './board.js';
-import { limitMessage, loadEndpoints, modelPicker } from './write.js';
+import { limitMessage, adviceNote, loadEndpoints, modelPicker } from './write.js';
 import { endpointByName, modelIds } from './modelpick.js';
 import { mdNodes } from './md.js';
 import { siteRequest, siteOutcome } from './web.js';
@@ -447,7 +447,8 @@ function conversation() {
     log.append(h('div', { class: 'ch-msg user pending' }, h('div', { class: 'ch-who' }, 'You', h('span', { class: 'status running' }, state)),
       h('div', { class: 'ch-text' }, C.pending.message),
       C.pending.set ? h('div', { class: 'dnote', title: 'Caps the viewer set on this af chat start' },
-        'limits: ' + Object.entries(C.pending.set).map(([k, v]) => `${k} ${v}`).join(', ')) : null));
+        'limits: ' + Object.entries(C.pending.set).map(([k, v]) => `${k} ${v}`).join(', ')) : null,
+      C.pending.advisory && C.pending.advisory.over ? adviceNote(C.pending.advisory) : null));
   }
   const cue = h('button', { type: 'button', class: 'ch-newcue', hidden: !C.unseen, title: 'Scroll to the latest message',
     onclick: () => { log.scrollTop = log.scrollHeight; } }, 'New message below');
@@ -563,7 +564,8 @@ function briefFields() {
 }
 
 // modelChoices is the endpoint and chat model of a new conversation, and
-// the board roles' models on the same endpoint (blank: the chat model).
+// the board roles' models on the same endpoint (blank: that endpoint's
+// default model, as in the session's own settings).
 // Every agent of the conversation calls that one endpoint, with its key.
 function modelChoices(o = {}) {
   if (C.eps === undefined) {
@@ -584,9 +586,10 @@ function modelChoices(o = {}) {
   C.endpoint = pick.endpoint();
   C.model = pick.model();
   const ids = modelIds(endpointByName(C.eps, C.endpoint));
+  const def = ((ep) => (ep && ep.default && C.eps.default_model) || '')(endpointByName(C.eps, C.endpoint));
   const roleSel = (role, label) => {
     const sel = h('select', { 'aria-label': `${label} model`, onchange: (e) => { C.roles[role] = e.target.value; } },
-      h('option', { value: '' }, 'same as the chat model'),
+      h('option', { value: '' }, def ? `default (${def})` : 'not set: choose one before you run it'),
       [...new Set([...ids, C.roles[role]].filter(Boolean))].map((m) => h('option', { value: m }, m)));
     sel.value = C.roles[role];
     return h('label', { class: 'fld' }, h('span', { class: 'fl' }, label), sel);
@@ -637,7 +640,7 @@ async function send(decision) {
   draw();
   try {
     const res = await apiSend('POST', '/api/chat/send', body);
-    C.pending = { message: shown, raw, since: C.pending ? C.pending.since : Date.now(), jobId: res.job && res.job.id, set: res.set || null,
+    C.pending = { message: shown, raw, since: C.pending ? C.pending.since : Date.now(), jobId: res.job && res.job.id, set: res.set || null, advisory: res.advisory || null,
       fresh: !body.continue, from: S.goal };
     if (!C.pending.jobId) C.pending = null; // nothing to follow
     C.autoSel = { since: Date.now() - 5000 };

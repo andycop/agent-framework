@@ -192,12 +192,11 @@ func TestStartLimits(t *testing.T) {
 	s.now = func() time.Time { return now }
 	run := map[string]any{"root": root, "task": "count", "policy": "none", "max_turns": 10}
 
-	// The call budget: a start that may need more than is left waits.
+	// The call budget only advises: a start that may need more goes ahead.
 	s.limits.callsLeft = 12
-	st, out := post(t, h, "/api/launch/run", run)
-	lim, _ := out["limits"].(map[string]any)
-	if st != http.StatusTooManyRequests || out["code"] != codeLimit || lim["calls_left"] != float64(12) || !strings.Contains(out["error"].(string), "up to 13 model calls") {
-		t.Errorf("over budget = %d %v", st, out)
+	st, out := post(t, h, "/api/launch/preview/run", run)
+	if a := adviceOf(t, out); st != http.StatusOK || out["may_start"] != true || !a.Over || a.CallsLeft != 12 || a.CallsOver != 1 || !strings.Contains(a.Text, "up to 13 model calls, 1 more than") {
+		t.Errorf("preview over the call budget = %d %v", st, out)
 	}
 	s.limits.callsLeft = callBudget
 
@@ -207,8 +206,8 @@ func TestStartLimits(t *testing.T) {
 		s.limits.starts[i] = now.Add(-time.Minute)
 	}
 	st, out = post(t, h, "/api/launch/run", run)
-	lim, _ = out["limits"].(map[string]any)
-	if st != http.StatusTooManyRequests || lim["starts_this_hour_left"] != float64(0) || !strings.Contains(out["error"].(string), "last hour") {
+	lim, _ := out["limits"].(map[string]any)
+	if st != http.StatusTooManyRequests || out["code"] != codeLimit || out["advisory"] != nil || lim["starts_this_hour_left"] != float64(0) || !strings.Contains(out["error"].(string), "last hour") {
 		t.Errorf("hourly cap = %d %v", st, out)
 	}
 	now = now.Add(time.Hour) // the hour rolls over
@@ -261,6 +260,12 @@ func TestStartLimits(t *testing.T) {
 	if ch.Limits.StartsLeft != maxStartsTotal-1 || ch.Limits.CeilTurns != ceilTurns {
 		t.Errorf("limits = %+v", ch.Limits)
 	}
+	// Past the call budget it starts all the same.
+	s.limits.callsLeft = 12
+	if st, out = post(t, h, "/api/launch/run", run); st != http.StatusAccepted || adviceOf(t, out).CallsOver != 1 {
+		t.Errorf("over the call budget = %d %v", st, out)
+	}
+	waitJob(t, h, ended)
 }
 
 // TestSettleCharges: the settled amount is what the database recorded for
@@ -567,9 +572,9 @@ func TestChatCapFlagsMatchAfChat(t *testing.T) {
 	}
 }
 
-// TestTokenBudget: each start reserves calls x per-request tokens; one
-// that does not fit is refused, the worst-case fork never fits the default
-// budget, and settlement gives back what was not used.
+// TestTokenBudget: each start reserves calls x per-request tokens; one that
+// does not fit, as the worst-case fork never does, starts with a warning, and
+// settlement gives back what was not used.
 func TestTokenBudget(t *testing.T) {
 	s, h, path, _ := limitServer(t)
 	root := corpusRoot(t, s)
@@ -584,26 +589,23 @@ func TestTokenBudget(t *testing.T) {
 	if out["reserve_tokens"] != float64((10+normaResumes)*ceilTokens) {
 		t.Errorf("windowed run reserves %v tokens", out["reserve_tokens"])
 	}
-	// A reserve that does not fit what is left is refused, saying what to lower.
+	// A reserve that does not fit what is left says so.
 	s.limits.tokensLeft = (60+normaResumes)*ceilTokens - 1
-	st, out := post(t, h, "/api/launch/run", run)
-	if st != http.StatusTooManyRequests || out["code"] != codeLimit || !strings.Contains(fmt.Sprint(out["error"]), "lower the turns, the runs") {
-		t.Errorf("start over the token budget = %d %v", st, out)
+	_, out = post(t, h, "/api/launch/preview/run", run)
+	if a := adviceOf(t, out); out["may_start"] != true || !a.Over || a.TokensOver != 1 || !strings.Contains(a.Text, "up to 12,600,000 input tokens, 1 more than") {
+		t.Errorf("preview over the token budget = %v", out)
 	}
 	s.limits.tokensLeft = tokenBudget
 	// The worst-case fork (24 forward runs at the turn ceiling, no window)
 	// does not fit the default budget.
 	worst := map[string]any{"from": "run1", "at": 1, "mode": "forward", "root": root, "max_runs": 24, "max_turns": 60}
 	_, out = post(t, h, "/api/launch/preview/fork", worst)
-	if out["may_start"] != false || out["reserve_tokens"].(float64) <= tokenBudget {
+	if out["may_start"] != true || out["reserve_tokens"].(float64) <= tokenBudget || !adviceOf(t, out).Over {
 		t.Errorf("worst-case fork preview = %v", out)
-	}
-	if st, out := post(t, h, "/api/launch/fork", worst); st != http.StatusTooManyRequests {
-		t.Errorf("worst-case fork start = %d %v", st, out)
 	}
 	// A start holds its tokens; the fake run recorded one call of 1000, so
 	// settling gives the others back.
-	st, out = post(t, h, "/api/launch/run", run)
+	st, out := post(t, h, "/api/launch/run", run)
 	if st != http.StatusAccepted || out["reserve_tokens"] != float64((60+normaResumes)*ceilTokens) {
 		t.Fatalf("start = %d %v", st, out)
 	}
@@ -616,6 +618,14 @@ func TestTokenBudget(t *testing.T) {
 	if ch.Limits.TokensLeft != tokenBudget-1000 || ch.Starts[0].Tokens != (60+normaResumes)*ceilTokens {
 		t.Errorf("after settling: %+v", ch.Limits)
 	}
+	// The worst-case fork starts, and the count goes past what is left.
+	if st, out := post(t, h, "/api/launch/fork", worst); st != http.StatusAccepted || !adviceOf(t, out).Over {
+		t.Errorf("worst-case fork start = %d %v", st, out)
+	}
+	if s.limits.tokensLeft >= 0 {
+		t.Errorf("tokens left while the fork runs: %d", s.limits.tokensLeft)
+	}
+	waitJob(t, h, ended)
 }
 
 // TestSettleRetriesFailedRead: when the session a job ran cannot be read as
@@ -761,7 +771,7 @@ func TestBoardStopInFlight(t *testing.T) {
 func TestLimitsBanner(t *testing.T) {
 	s, _, _ := newWriteServer(t)
 	b := s.LimitsBanner()
-	for _, want := range []string{"3000 model calls", "200000000 input tokens", "$100.00 by the prices", "gets back what it did not use", "Ceilings: 60 turns"} {
+	for _, want := range []string{"ADVICE ONLY: budgets of 3000 model calls", "goes ahead with a warning", "200000000 input tokens", "$100.00 by the prices", "gets back what it did not use", "Ceilings: 60 turns"} {
 		if !strings.Contains(b, want) {
 			t.Errorf("banner lacks %q: %s", want, b)
 		}

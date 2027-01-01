@@ -263,7 +263,7 @@ func TestLaunchValidation(t *testing.T) {
 	}
 	_, h3, _ := newWriteServer(t, sameCorpus, func(o *Options) { o.Setup = true })
 	rec = writeReq(t, h3, http.MethodPost, "/api/launch/run", base())
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "set the base URL in Settings") {
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "set the base URL in Server settings") {
 		t.Errorf("no endpoint in setup mode: %d %s", rec.Code, rec.Body.String())
 	}
 }

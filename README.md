@@ -116,15 +116,16 @@ AF_API_KEY=your-key
 
 Then, in the viewer:
 
-1. **Set your model's prices first**: in Settings, name the model under "Models
-   to offer" and give its input and output price (0 is free). A model without a
-   price counts as an expensive one, and a default session is then refused as
-   over the server's budget.
+1. **Set your model's prices first**: in Server settings (top right), name the
+   model under "Models to offer" and give its input and output price (0 is free). A model without a
+   price counts as an expensive one, so the worst case shown beside Run comes out
+   far too high.
 2. Write what you want to know in the chat. It prepares a draft session.
-3. Open the draft, look through its settings, and press Run.
+3. Open the draft and look at its Session settings: "Size and cost" holds what moves
+   the worst case, and the rest is under Advanced. Press Run.
 
-`--setup` unlocks prices, endpoints and folders in Settings. When they are right,
-run `./run app down` and `./run app up` to lock them again.
+`--setup` unlocks prices, endpoints and folders in Server settings. When they are
+right, run `./run app down` and `./run app up` to lock them again.
 
 The forwarder address must be reachable from a container, so a server that listens
 only on this machine's loopback address will not do, and `AF_BASE_URL` must be
@@ -150,8 +151,9 @@ What keeps it in hand is a budget the planner has to manage:
 
 The server that starts sessions from the viewer has a budget of its own in US
 dollars (default 100, until it is restarted). Each start reserves the most it
-could cost at the prices you set, and gets back what it did not use. This is an
-estimate: put a hard cap on the API key as well.
+could cost at the prices you set, and gets back what it did not use. The budget
+only advises: a start that may go past it says by how much, and starts. The limit
+that holds is a hard cap on the API key, so set one.
 
 Details: [docs/sessions.md](docs/sessions.md#budgets-and-the-living-report).
 

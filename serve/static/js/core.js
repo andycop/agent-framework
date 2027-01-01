@@ -215,7 +215,6 @@ async function parse(res) {
     err.code = body && body.code;
     err.fix = body && body.fix;
     err.limits = body && body.limits; // what is left, on a start refused by a limit
-    err.next_extension_usd = body && body.next_extension_usd; // with code budget_reached
     err.flag = body && body.flag;
     err.field = body && body.field; // the setting a refused settings change names
     throw err;
@@ -657,7 +656,7 @@ export function costText(x) {
   if (typeof x.estimated_cost_usd === 'number') return `cost: ${about(x.estimated_cost_usd)}`;
   return x.cost_at_fallback_rate ? `cost: ${about(x.cost_usd_at_fallback_rate)}, no price set` : '';
 }
-export const costTitle = (x) => 'Estimated from the recorded tokens at the prices in Settings' + (x && x.price_note ? `; ${x.price_note}` : '');
+export const costTitle = (x) => 'Estimated from the recorded tokens at the prices in Server settings' + (x && x.price_note ? `; ${x.price_note}` : '');
 
 // shareText is what a task was given and used, and what it is confined to.
 export const SHARE_TITLE = 'The model calls its worker made, of the most the planner gave it, and the folder or file it is confined to';

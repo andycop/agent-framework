@@ -444,7 +444,7 @@ test('Work: where and screen give mode and goal and no tab; work parts only in W
   assert.match(o.panels, /columns: the chat, the sessions list folded to a rail, the session/);
   assert.match(o.panels, /Experiment, 2 waiting\)/);
   assert.equal(o.sections, 'open: board; closed: brief');
-  assert.ok(o.controls.some((c) => /a draft: nothing has run; Settings editable/.test(c)));
+  assert.ok(o.controls.some((c) => /a draft: nothing has run; Session settings editable/.test(c)));
   assert.ok(o.controls.some((c) => /left list: Sessions \(Work\)/.test(c)));
   assert.ok(o.controls.some((c) => /2 decisions waiting for the person \(1 late: .*Answer late.*; 1 held/.test(c)));
   assert.ok(o.controls.some((c) => /parked, and its runner is gone/.test(c)));

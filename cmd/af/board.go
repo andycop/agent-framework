@@ -432,12 +432,8 @@ func (bf *boardFlags) apply(base board.Config) (board.Config, error) {
 		}
 		c.Root = abs
 	}
-	if m := os.Getenv("AF_MODEL"); m != "" && !bf.keepEmptyModels {
-		for _, rc := range []*board.RoleConfig{&c.Planner, &c.Worker, &c.Reviewer} {
-			if rc.Model == "" {
-				rc.Model = m
-			}
-		}
+	if !bf.keepEmptyModels {
+		c = c.WithModels(os.Getenv("AF_MODEL"))
 	}
 	return c.Normalize()
 }
@@ -489,7 +485,9 @@ func cmdBoardRun(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 	baseURL, key := os.Getenv("AF_BASE_URL"), os.Getenv("AF_API_KEY")
-	if baseURL == "" || os.Getenv("AF_MODEL") == "" {
+	// A session that exists says itself which of its roles need AF_MODEL
+	// (checkModels).
+	if baseURL == "" || os.Getenv("AF_MODEL") == "" && *sessionID == "" && *resume == "" {
 		return errors.New("board run: set AF_BASE_URL and AF_MODEL (and AF_API_KEY if the endpoint needs one)")
 	}
 	if key == "" {
@@ -509,6 +507,13 @@ func cmdBoardRun(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New("board run: --resume carries a session on as it was; give no --session, --goal, --from, --group or config flags with it")
 		}
 		id = *resume
+		sess, err := db.GetSession(ctx, id)
+		if err != nil {
+			return fmt.Errorf("board run: session %s: %w", id, err)
+		}
+		if err := checkModels(sess); err != nil {
+			return err
+		}
 	case id != "":
 		if *goal != "" || *from != "" || *group != "" || bf.configChanged() {
 			return errors.New("board run: a session id runs a session as it was created; give no --goal, --from, --group or config flags with it " +
@@ -517,6 +522,9 @@ func cmdBoardRun(ctx context.Context, args []string, out io.Writer) error {
 		sess, err := db.GetSession(ctx, id)
 		if err != nil {
 			return fmt.Errorf("board run: session %s: %w", id, err)
+		}
+		if err := checkModels(sess); err != nil {
+			return err
 		}
 		if sess.Draft {
 			by := "person (af board run)"
@@ -694,20 +702,32 @@ func createBoardSession(ctx context.Context, db *store.DB, goal, from, group, la
 func (bf *boardFlags) defaultsFor(cfg board.Config) (board.Config, error) {
 	d := board.Defaults()
 	d.Root = cfg.Root
-	if m := os.Getenv("AF_MODEL"); m != "" {
-		d.Planner.Model, d.Worker.Model, d.Reviewer.Model = m, m, m
-	}
-	return d.Normalize()
+	return d.WithModels(os.Getenv("AF_MODEL")).Normalize()
 }
 
 func newGroupID() string { return "G" + time.Now().UTC().Format("20060102-150405.000000") }
 
-// boardFactory builds agent runs against the endpoint in the environment.
+// checkModels refuses a session with a role that would call a model and has
+// none: neither its own nor AF_MODEL, the endpoint's default. A configuration
+// that cannot be read is left to what reads it next.
+func checkModels(sess store.Session) error {
+	cfg, err := board.ParseConfig(sess.ConfigJSON)
+	if err != nil {
+		return nil
+	}
+	if none := cfg.NoModel(os.Getenv("AF_MODEL")); len(none) > 0 {
+		return fmt.Errorf("board run: no model is set for %s of session %s, and there is no default model: set AF_MODEL", board.RolesText(none), sess.ID)
+	}
+	return nil
+}
+
+// boardFactory builds agent runs against the endpoint in the environment. A
+// role without a model of its own runs on AF_MODEL, the endpoint's default.
 func boardFactory(root *tools.Root, baseURL, key string) board.Factory {
 	return func(role string, rc board.RoleConfig) (board.AgentSpec, error) {
-		model := rc.Model
+		model := rc.ModelOr(os.Getenv("AF_MODEL"))
 		if model == "" {
-			model = os.Getenv("AF_MODEL")
+			return board.AgentSpec{}, fmt.Errorf("no model is set for the %s, and there is no default model: set AF_MODEL", role)
 		}
 		pc := providerConfig(baseURL, key, model)
 		served := watchServed(&pc)

@@ -20,13 +20,31 @@ export function noteStart(res) {
 // left, for the person.
 export function limitMessage(ex) {
   if (ex.code === 'busy') return 'A job is already running. Stop it or wait for it to finish.';
-  if (ex.code === 'budget_reached') {
-    return ex.message + (ex.next_extension_usd ? `. Or add ${usdText(ex.next_extension_usd)} to the budget: the button at the top of the page asks you.` : '.');
-  }
   if (ex.code !== 'limit' || !ex.limits) return ex.message;
   const l = ex.limits;
-  return `${ex.message}. Left: ${l.starts_this_hour_left} starts this hour, ${l.starts_left} in all, ${l.calls_left} model calls, ` +
-    `${l.input_tokens_left} input tokens${l.held_for && l.held_for.length ? ` (more held until board session ${l.held_for[0]} ends)` : ''} (${l.resets}).`;
+  return `${ex.message}. Left: ${l.starts_this_hour_left} starts this hour, ${l.starts_left} in all (${l.resets}).`;
+}
+
+// adviceNote is what the server says a start may cost at most (advisory in a
+// session's settings, a preview and the answer to a start), marked when it is
+// more than is left of the budget. It is advice: nothing waits for it.
+export const adviceNote = (a) => (a && a.text ? h('div', { class: 'start-advice' + (a.over ? ' over' : ''), role: 'note' }, a.text) : null);
+
+// advisor shows that advice in a form as it is filled in, from the preview at
+// path of what body() gives. While the form is not complete it shows nothing.
+export function advisor(path, body) {
+  const el = h('div', { class: 'start-advice-slot' });
+  let timer = 0, last = 0;
+  const ask = () => {
+    clearTimeout(timer);
+    const n = ++last;
+    timer = setTimeout(async () => {
+      let a = null;
+      try { a = (await apiSend('POST', path, body())).advisory; } catch (e) { /* not complete, or the start itself will say why */ }
+      if (n === last) el.replaceChildren(...[adviceNote(a)].filter(Boolean));
+    }, 400);
+  };
+  return { el, ask };
 }
 const followed = new Set(); // job ids whose run has been selected already
 
@@ -54,7 +72,7 @@ export async function initWrite() {
   bar.replaceChildren(
     h('button', { id: 'jobPill', class: 'jobpill', type: 'button', hidden: true, onclick: openJob }),
     h('button', { class: 'btn-ghost', type: 'button', onclick: openLaunch }, 'New run'),
-    h('button', { class: 'btn-ghost', type: 'button', onclick: () => openSettings() }, 'Settings'),
+    h('button', { class: 'btn-ghost', type: 'button', title: 'What this af serve uses for every session: endpoints, models and their prices, folders, the budget', onclick: () => openSettings() }, 'Server settings'),
     ...(noPeer ? [noPeer] : []),
     ...(agentNote ? [agentNote] : []),
   );
@@ -234,9 +252,10 @@ async function openLaunch() {
   // The model for policy calls is on the run's endpoint, so its choices follow it.
   const picker = modelPicker(eps, { model: st.model || '', onChange: () => adv.setChoices(modelIds(picker.endpointRecord())) });
   adv.setChoices(modelIds(picker.endpointRecord()));
+  const advice = advisor('/api/launch/preview/run', () => request());
 
   const endpoint = eps && !eps.endpoints.length
-    ? h('div', { class: 'derr' }, st.setup ? 'No endpoint is set. Open Settings and enter a base URL first.' : (st.setup_hint || 'No endpoint is set.'))
+    ? h('div', { class: 'derr' }, st.setup ? 'No endpoint is set. Open Server settings and enter a base URL first.' : (st.setup_hint || 'No endpoint is set.'))
     : null;
 
   const form = h('form', { class: 'dlg-form', novalidate: true },
@@ -252,18 +271,16 @@ async function openLaunch() {
       field('Target tokens', target, '0 = none'), field('Context window', windowIn, '0 = unknown')),
     h('div', { class: 'grid4' }, field('Temperature', temp, 'empty = server default')),
     adv.el,
-    err, busy,
+    err, busy, advice.el,
     h('div', { class: 'dlg-b' }, h('button', { class: 'btn-ghost', type: 'button', onclick: () => d.close() }, 'Cancel'), submit));
 
   const running = lastJob && lastJob.state === 'running';
   busy.hidden = !running;
   submit.disabled = running || !opts.can_launch;
 
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    showErr(err, '');
-    let extra;
-    try { extra = adv.values(); } catch (ex) { showErr(err, ex.message); return; }
+  // request is what Start sends, or throws on a value that is not one.
+  function request() {
+    const extra = adv.values();
     const body = {
       root: root.value, task: task.value, endpoint: picker.endpoint(), model: picker.model(), policy: policy.value,
       tools: toolBoxes.map((l) => l.querySelector('input')).filter((c) => c.checked).map((c) => c.value),
@@ -273,9 +290,18 @@ async function openLaunch() {
     };
     if (temp.value.trim() !== '') {
       const t = Number(temp.value);
-      if (!Number.isFinite(t)) { showErr(err, 'Temperature must be a number.'); return; }
+      if (!Number.isFinite(t)) throw new Error('Temperature must be a number.');
       body.temperature = t;
     }
+    return body;
+  }
+  form.addEventListener('input', advice.ask);
+  form.addEventListener('change', advice.ask);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showErr(err, '');
+    let body;
+    try { body = request(); } catch (ex) { showErr(err, ex.message); return; }
     submit.disabled = true;
     try {
       const res = await apiSend('POST', '/api/launch/run', body);
@@ -396,40 +422,11 @@ function renderJob(d, j) {
   log.scrollTop = atBottom ? log.scrollHeight : keepTop;
 }
 
-// ---------- settings ----------
-// openSettingsForm opens Settings; the promise resolves with the dialog once
+// ---------- server settings ----------
+const SERVER_SETTINGS = 'Server settings';
+// openSettingsForm opens Server settings; the promise resolves with the dialog once
 // the form is drawn. Saving still takes the person's click on Save.
 export function openSettingsForm() { return openSettings(false); }
-
-// ---------- budget ----------
-// openBudget shows the starts refused for want of money, each with the one
-// step the person may add. Approving starts nothing: they run it again.
-export async function openBudget(done) {
-  const d = dialog('dlgBudget', 'Budget');
-  document.body.append(d);
-  d.showModal();
-  const err = errBox();
-  const show = (b, said) => {
-    const wait = (b.requests || []).filter((q) => q.state === 'pending');
-    fill(d, 'Budget reached',
-      said ? h('div', { class: 'okbox', role: 'status' }, said) : null,
-      h('div', { class: 'dnote' }, `${usdText(b.budget.spent_usd)} spent and ${usdText(b.budget.reserved_usd)} reserved of ${usdText(b.budget.total_usd)}; ${usdText(b.budget.left_usd)} left.`),
-      wait.map((q) => h('div', { class: 'fld', data: { request: q.id } },
-        h('span', { class: 'fl' }, `${q.kind}: ${q.for}`), h('div', null, `Asked by ${q.by}. ${q.text}`), q.price_note ? h('div', { class: 'fn' }, q.price_note) : null,
-        h('div', { class: 'dlg-b' }, h('button', { type: 'button', class: 'btn-ghost', onclick: () => answer(q, false) }, 'Refuse'),
-          h('button', { type: 'button', class: 'btn-primary', onclick: () => answer(q, true) }, `Add ${usdText(q.extension_usd)}`)))),
-      wait.length ? null : h('div', { class: 'dnote' }, 'Nothing waits for you.'), err);
-    if (done) done();
-  };
-  const answer = async (q, approve) => {
-    showErr(err, '');
-    try {
-      const b = await apiSend('POST', '/api/budget/requests/' + encodeURIComponent(q.id), { approve });
-      show(b, approve ? `The budget is now ${usdText(b.budget.total_usd)}. Nothing was started: start ${q.session ? `session ${q.session}` : 'it'} again when you are ready.` : 'Refused. The budget is as it was.');
-    } catch (e) { showErr(err, e.message); }
-  };
-  try { show(await api('/api/budget'), ''); } catch (e) { fill(d, 'Budget reached', h('div', { class: 'derr' }, e.message)); }
-}
 
 // ---------- known state and refusals ----------
 // For the person only: the server refuses both routes to an agent, and
@@ -444,7 +441,7 @@ export function diffText(x) {
   return `${x.field}: ${x.old} is now ${x.new}${by}`;
 }
 
-// knownStateView is the Settings dialog's block: how this instance differs
+// knownStateView is the Server settings dialog's block: how this instance differs
 // from the state the person saved, and how to go back to it. A reset
 // restarts the container, so it is a command, not a button.
 export function knownStateView() {
@@ -608,15 +605,15 @@ function endpointRows(st, setup) {
 // person: the person opened it themselves, so it also shows what is only for
 // them.
 async function openSettings(person = true) {
-  const d = dialog('dlgSettings', 'Settings');
-  fill(d, 'Settings', h('div', { class: 'dnote' }, 'Loading...'));
+  const d = dialog('dlgSettings', SERVER_SETTINGS);
+  fill(d, SERVER_SETTINGS, h('div', { class: 'dnote' }, 'Loading...'));
   document.body.append(d);
   d.showModal();
   let st;
   try {
     st = await api('/api/settings');
   } catch (e) {
-    fill(d, 'Settings', h('div', { class: 'derr' }, 'Could not load settings: ' + e.message));
+    fill(d, SERVER_SETTINGS, h('div', { class: 'derr' }, 'Could not load settings: ' + e.message));
     return;
   }
   renderSettings(d, st, '', person);
@@ -659,6 +656,7 @@ function renderSettings(d, st, saved, person) {
     ? 'One folder per line. Outside setup mode, runs, forks and chats may read only inside these. Blank means the corpus folder next to af serve, when there is one.'
     : lockNote();
   const form = h('form', { class: 'dlg-form', novalidate: true },
+    h('div', { class: 'dnote' }, 'These govern this af serve process, so every session and run it starts. What one session may do and spend is in that session\'s own Session settings.'),
     h('div', { class: 'dl' }, 'In effect'), inEffect,
     setup
       ? h('div', { class: 'okbox', role: 'status' }, 'Setup mode: the endpoints, keys and root folders can be changed. Restart without --setup when done.')
@@ -673,9 +671,8 @@ function renderSettings(d, st, saved, person) {
         ? 'What you know about each model, used to size its context and pace its calls. Blank means unknown. Give the model\'s true window, even above this server\'s ceiling: a draft takes the smaller of the two. Calls at once 1 to 16, estimate ratio 0.5 to 4. Saved with the model list.'
         : lockNote())),
     field('Budget in US dollars', budget, h('span', null,
-      `${usdText(bud.spent_usd)} spent and ${usdText(bud.reserved_usd)} reserved of ${usdText(bud.total_usd)}` +
-      `${bud.extended_usd ? ` (${usdText(bud.budget_usd)} and ${bud.extensions} extension${bud.extensions === 1 ? '' : 's'}, ${usdText(bud.extended_usd)})` : ''}, ${usdText(bud.left_usd)} left. ` +
-      `The next extension you could approve is ${usdText(bud.next_extension_usd)}. What this server may spend until it is restarted; blank means 100. ` +
+      `${usdText(bud.spent_usd)} spent and ${usdText(bud.reserved_usd)} reserved of ${usdText(bud.budget_usd)}, ${bud.over_usd ? `${usdText(bud.over_usd)} over` : `${usdText(bud.left_usd)} left`}. ` +
+      'What you expect this server to spend until it is restarted; blank means 100. It only advises: a start that may go past it says so and starts. The cap on your API key is the real limit. ' +
       'A model with no price counts at the highest price on its endpoint, or at $10 in and $50 out when none has one. ', setup ? null : lockNote())),
     h('div', { class: 'fld' }, h('span', { class: 'fl' }, 'API key'),
       h('span', { class: 'fn' }, st.key_set ? `Set${src(st.key_source)}. ` : 'Not set. ',
@@ -723,5 +720,5 @@ function renderSettings(d, st, saved, person) {
       submit.disabled = false;
     }
   });
-  fill(d, 'Settings', form);
+  fill(d, SERVER_SETTINGS, form);
 }

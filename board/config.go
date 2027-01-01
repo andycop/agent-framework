@@ -557,6 +557,57 @@ func (c Config) Role(role string) RoleConfig {
 	return c.Worker
 }
 
+// ModelOr is the model the role runs on: its own, else def, its endpoint's
+// default model. It is never another role's. "" when neither is set.
+func (r RoleConfig) ModelOr(def string) string {
+	if r.Model != "" {
+		return r.Model
+	}
+	return def
+}
+
+// WithModels is c with every role's model as it would run (ModelOr), where def
+// is the default model of c's endpoint.
+func (c Config) WithModels(def string) Config {
+	for _, r := range roleNames {
+		rc := c.roleRef(r)
+		rc.Model = rc.ModelOr(def)
+	}
+	return c
+}
+
+// CallingRoles are the roles that make model calls in a session with this
+// configuration: the reviewer's only run is the check of a proposed answer
+// (session.review), which there is none of when the planner decides.
+func (c Config) CallingRoles() []string {
+	if c.GoalDecider == DeciderReviewer {
+		return slices.Clone(roleNames)
+	}
+	return []string{RolePlanner, RoleWorker}
+}
+
+// NoModel are the roles that would call a model and have none, where def is
+// the default model of c's endpoint.
+func (c Config) NoModel(def string) []string {
+	return slices.DeleteFunc(c.CallingRoles(), func(r string) bool { return c.Role(r).ModelOr(def) != "" })
+}
+
+// RolesText names roles in a sentence: "the planner and the reviewer".
+func RolesText(roles []string) string {
+	s := ""
+	for i, r := range roles {
+		switch {
+		case i == 0:
+		case i == len(roles)-1:
+			s += " and "
+		default:
+			s += ", "
+		}
+		s += "the " + r
+	}
+	return s
+}
+
 // JSON returns the configuration as the JSON stored in config_json.
 func (c Config) JSON() string {
 	b, _ := json.Marshal(c) // plain values only; cannot fail

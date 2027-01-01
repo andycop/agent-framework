@@ -130,12 +130,12 @@ func (p prices) priceShares(shares []Share) (out []Share, none []string) {
 		kinds := slices.Clone(x.Kinds)
 		for i, k := range kinds {
 			r, priced := p.of(k.Endpoint, k.Model)
-			kinds[i].rate = r
+			kinds[i].rate, kinds[i].unpriced = r, !priced
 			if !priced && !slices.Contains(none, k.Model) {
 				none = append(none, k.Model)
 			}
 		}
-		out = append(out, Share{Calls: x.Calls, Kinds: kinds})
+		out = append(out, Share{Calls: x.Calls, Kinds: kinds, Note: x.Note})
 	}
 	return out, none
 }

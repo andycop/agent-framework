@@ -53,7 +53,7 @@ these limits higher or not at all.
 | `success_criteria` | `--criterion` (repeat) | none | 10 |
 | `root` | `--root` | | an allowed folder |
 | `endpoint` | | the default endpoint | |
-| `planner.model`, `worker.model`, `reviewer.model` | `--planner-model`, ... | `AF_MODEL` | |
+| `planner.model`, `worker.model`, `reviewer.model` | `--planner-model`, ... | the endpoint's default model: in the viewer, the one in Server settings; in the shell, `AF_MODEL` | |
 | `workers` | `--workers` | 2 | 8 (32 from the shell) |
 | `review` | `--decider planner\|reviewer`; `af chat`: `--review` | off; from the chat, on when there are success criteria | |
 | `max_concurrent_calls` | `--max-concurrent-calls` | 1 | 16 |
@@ -88,7 +88,7 @@ these limits higher or not at all.
 | `escalation.unanswered` | `--unanswered` | `hold` in the viewer and the chat, `default_after` from the shell | |
 | `escalation.decision_wait_minutes` | `--decision-wait` (a duration) | 5 | |
 | `planner.policy`, ... | `--planner-policy`, ... | `none` | |
-| `planner.context_window`, ... | `--window` (all roles) | what Settings says of the model, else unknown | 200000 |
+| `planner.context_window`, ... | `--window` (all roles) | what Server settings says of the model, else unknown | 200000 |
 | `planner.target_tokens`, ... | `--target` (all roles) | none | 200000 |
 | `planner.mask_keep`, ... | `--mask-keep` (all roles) | 3 | 100 |
 | `planner.max_tokens`, ... | `--max-tokens` (all roles) | 4096 | 200000 |
@@ -113,12 +113,13 @@ servers often serve only one. With an endpoint that takes more, raise `max_concu
 | Variable | Meaning |
 |---|---|
 | `AF_BASE_URL` | base URL of an OpenAI-compatible endpoint, usually ending in `/v1` |
-| `AF_MODEL` | model name sent to it |
+| `AF_MODEL` | the endpoint's default model: what runs where no other model is chosen, such as a session role without one |
 | `AF_API_KEY` | bearer key; optional, a placeholder is sent when unset |
 | `AF_KEY_<NAME>` | key of a named endpoint, for `af serve` |
 | `AF_ENDPOINT_<n>_NAME`, `_URL`, `_KEY` | more endpoints for `af fork`, counted from 1 |
 
-Nothing about the endpoint, key or model is hard-coded. `af run`, `af chat` and `af board` need the first two.
+Nothing about the endpoint, key or model is hard-coded. `af run`, `af chat` and `af board run` need the first two,
+except that `af board run SESSION` needs no `AF_MODEL` when every role that runs has a model of its own.
 
 ### `./dev` and `./run`
 

@@ -20,13 +20,15 @@ import (
 	"github.com/andycop/agent-framework/store"
 )
 
-// mixedFacts are an expensive planner and cheap workers and reviewer.
+// mixedFacts are the prices of an expensive planner and cheap workers and
+// reviewer, and mixedModels a session of them, whose answer is reviewed.
 func mixedFacts() map[string]board.ModelFacts {
 	return map[string]board.ModelFacts{"big": priced(4, 20), "small": priced(0.10, 0.50)}
 }
 
 func mixedModels(c *board.Config) {
 	c.Planner.Model, c.Worker.Model, c.Reviewer.Model = "big", "small", "small"
+	c.GoalDecider = board.DeciderReviewer
 }
 
 func windows(n int) func(*board.Config) {
@@ -50,6 +52,10 @@ func TestDollarReservation(t *testing.T) {
 		{"mixed, windows unknown", mixedModels, mixedFacts(), 66*(200_000*4+4096*20) + 300*(20_000+2048), 1, 0},
 		{"mixed, 32k windows", windows(32768), mixedFacts(), 14_057_472 + 1_597_440, 6, 0},
 		{"an expensive reviewer", func(c *board.Config) { windows(10_000)(c); c.Reviewer.Model = "big" }, mixedFacts(), 366 * (40_000 + 81_920), 2, 0},
+		{"an expensive reviewer that never runs", func(c *board.Config) {
+			windows(32768)(c)
+			c.Reviewer.Model, c.GoalDecider = "big", board.DeciderPlanner
+		}, mixedFacts(), 14_057_472 + 1_597_440, 6, 0},
 		{"free", mixedModels, map[string]board.ModelFacts{"big": priced(0, 0), "small": priced(0, 0)}, 0, 0, 0},
 		{"free workers", windows(32768), map[string]board.ModelFacts{"big": priced(4, 20), "small": priced(0, 0)}, 14_057_472, 7, 0},
 		{"one model unpriced: the highest of the endpoint", windows(32768), map[string]board.ModelFacts{"big": priced(4, 20)}, 366 * 212_992, 1, 1},
@@ -70,17 +76,6 @@ func TestDollarReservation(t *testing.T) {
 		if len(none) != x.none {
 			t.Errorf("%s: unpriced %v", x.name, none)
 		}
-	}
-}
-
-func TestExtensionSteps(t *testing.T) {
-	for i, want := range []int{20 * micro, 4 * micro, 800_000, 160_000} {
-		if got := extension(100*micro, i+1); got != want {
-			t.Errorf("step %d of 100 dollars = %d, want %d", i+1, got, want)
-		}
-	}
-	if a, b, c := extension(callBudget, 1), extension(callBudget, 2), extension(tokenBudget, 1); a != 600 || b != 120 || c != 40_000_000 {
-		t.Errorf("steps of the backstops: %d %d %d", a, b, c)
 	}
 }
 
@@ -116,136 +111,109 @@ func budgetNow(t *testing.T, h http.Handler) budgetOut {
 	return out
 }
 
-// The whole of an extension: a refusal with its figures, the request, the
-// person's answer, and the start that then fits.
-func TestBudgetReachedAndExtended(t *testing.T) {
-	s, h, _, audit, draft := dollarServer(t)
-	first, second := draft(mixedModels), draft(func(c *board.Config) { // 66 calls: 48.70 dollars
+// adviceOf is the advisory of an answer.
+func adviceOf(t *testing.T, out map[string]any) advisoryJSON {
+	t.Helper()
+	var a advisoryJSON
+	b, _ := json.Marshal(out["advisory"])
+	if out["advisory"] == nil || json.Unmarshal(b, &a) != nil {
+		t.Fatalf("no advisory in %v", out)
+	}
+	return a
+}
+
+func near(a, b float64) bool { return math.Abs(a-b) < 0.01 }
+
+// The budget advises: a start past it goes ahead and says by how much, before
+// it and in its answer, and the count goes on past the budget.
+func TestAStartOverTheBudgetGoesAheadWithAdvice(t *testing.T) {
+	s, h, w, audit, draft := dollarServer(t)
+	first, second := draft(mixedModels), draft(func(c *board.Config) { // 66 calls: 48.72 dollars
 		mixedModels(c)
 		c.Limits.MaxModelCalls = 1
 		c.Planner.Window = 164_000
 	})
 	st, out := startSession(t, h, first)
-	if st != http.StatusAccepted || math.Abs(out["reserve_usd"].(float64)-64.82) > 0.01 || out["price_note"] != nil {
+	if st != http.StatusAccepted || !near(out["reserve_usd"].(float64), 64.82) || out["price_note"] != nil {
 		t.Fatalf("first = %d %v", st, out)
 	}
+	if a := adviceOf(t, out); a.Over || a.OverUSD != 0 || a.Budget != 100 || a.Left != 100 || !near(a.Estimate, 64.82) || len(a.Unpriced) != 0 ||
+		a.Text != "Worst case about $64.82; $100.00 left of the $100.00 budget set for this server. This is advice and stops nothing: your API key's own cap is the real limit." {
+		t.Errorf("first: %+v", a)
+	}
+	// The form of the second says so before it is run, and to no agent.
+	var form draftSettingsJSON
+	getJSON(t, h, "/api/board/sessions/"+second+"/settings", &form)
+	if a := form.Advisory; a == nil || !a.Over || !near(a.Estimate, 48.72) || !near(a.Left, 35.18) || !near(a.OverUSD, 13.55) {
+		t.Errorf("the form's advice: %+v", form.Advisory)
+	}
+	if rec := send(h, http.MethodGet, "/api/board/sessions/"+second+"/settings", "", asAgent("helper")...); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"advisory":null`) {
+		t.Errorf("the form for an agent = %d, with advice", rec.Code)
+	}
 	st, out = startSession(t, h, second)
-	want := "this start may cost up to $48.72, and this server's budget has $35.18 left: $100.00 in all, $64.82 reserved by running work, $0.00 spent"
-	if st != http.StatusTooManyRequests || out["code"] != codeBudget || !strings.HasPrefix(out["error"].(string), want) ||
-		out["next_extension_usd"] != 20.0 || out["request"] != "B1" {
-		t.Fatalf("second = %d %v\nwant %s", st, out, want)
+	if st != http.StatusAccepted || out["error"] != nil {
+		t.Fatalf("second = %d %v", st, out)
 	}
-	// Asked again, there is still one request; it is in the waiting data.
-	startSession(t, h, second)
-	var waiting boardWaitingJSON
-	getJSON(t, h, "/api/board/waiting", &waiting)
-	if len(waiting.BudgetRequests) != 1 || waiting.Total != 0 {
-		t.Fatalf("waiting: %+v", waiting)
+	const want = "Worst case about $48.72; $35.18 left of the $100.00 budget set for this server, so up to $13.55 over. "
+	if a := adviceOf(t, out); !a.Over || !near(a.OverUSD, 13.55) || !strings.HasPrefix(a.Text, want) {
+		t.Errorf("second: %+v", a)
 	}
-	q := waiting.BudgetRequests[0]
-	if q.ID != "B2" || q.By != "person" || q.Kind != "board" || q.Session != second || !q.Covers || q.Extension != 20 || math.Abs(q.Short-13.54) > 0.01 {
-		t.Errorf("request: %+v", q)
+	b := budgetNow(t, h).Budget
+	if b.Base != 100 || b.Left != 0 || !near(b.Over, 13.55) || !near(b.Reserved, 113.55) {
+		t.Errorf("after both: %+v", b)
 	}
-	calls, tokens, _ := budget(s)
-
-	// An agent may not answer; refusing changes nothing.
-	if st, out := post(t, h, "/api/budget/requests/B2", map[string]any{"approve": true}, asAgent("helper")...); st != http.StatusForbidden || out["code"] != "person_only" {
-		t.Errorf("an agent's approval = %d %v", st, out)
-	}
-	if st, _ := post(t, h, "/api/budget/requests/B2", map[string]any{}); st != http.StatusBadRequest {
-		t.Errorf("no answer given = %d", st)
-	}
-	if st, out := post(t, h, "/api/budget/requests/B2", map[string]any{"approve": false}); st != http.StatusOK {
-		t.Fatalf("refuse = %d %v", st, out)
-	}
-	b := budgetNow(t, h)
-	if b.Budget.Total != 100 || b.Budget.Next != 20 || b.Budget.Extensions != 0 || b.Requests[0].State != requestRefused {
-		t.Errorf("after a refusal: %+v", b)
-	}
-	if st, out := post(t, h, "/api/budget/requests/B2", map[string]any{"approve": true}); st != http.StatusConflict {
-		t.Errorf("approving a refused request = %d %v", st, out)
-	}
-
-	// Approved: one step, the backstops too, and nothing starts by itself.
-	startSession(t, h, second)
-	starts := s.limits.total
-	if st, out := post(t, h, "/api/budget/requests/B3", map[string]any{"approve": true}); st != http.StatusOK {
-		t.Fatalf("approve = %d %v", st, out)
-	}
-	b = budgetNow(t, h)
-	if b.Budget.Total != 120 || b.Budget.Extended != 20 || b.Budget.Next != 4 || b.Budget.Extensions != 1 {
-		t.Errorf("after an approval: %+v", b.Budget)
-	}
-	if c, tk, _ := budget(s); c != calls+600 || tk != tokens+40_000_000 || s.limits.total != starts {
-		t.Errorf("backstops: %d calls and %d tokens, were %d and %d; starts %d, were %d", c, tk, calls, tokens, s.limits.total, starts)
-	}
-	if st, out := post(t, h, "/api/budget/requests/B3", map[string]any{"approve": true}); st != http.StatusConflict {
-		t.Errorf("approving twice = %d %v", st, out)
-	}
-	if st, out := startSession(t, h, second); st != http.StatusAccepted {
-		t.Fatalf("after the extension = %d %v", st, out)
-	}
-
-	// The next step is smaller, and says so when it is not enough.
-	st, out = startSession(t, h, draft(mixedModels))
-	if st != http.StatusTooManyRequests || out["next_extension_usd"] != 4.0 {
+	// A third counts from past the budget.
+	third := draft(mixedModels)
+	if st, out = startSession(t, h, third); st != http.StatusAccepted {
 		t.Fatalf("third = %d %v", st, out)
 	}
-	b = budgetNow(t, h)
-	if q := b.Requests[len(b.Requests)-1]; q.Covers || !strings.Contains(q.Text, "The next extension is $4.00, which does not cover it: $") {
-		t.Errorf("request: %+v", q)
+	if a := adviceOf(t, out); a.Left != 0 || !near(a.OverUSD, 13.55+64.82) {
+		t.Errorf("third: %+v", a)
 	}
-	for _, line := range []string{"budget extension B1 requested by=\"person\" kind=board session=\"" + second + "\" needs_usd=48.72 extension_usd=20.00; budget: 100.00 dollars, 35.18 left",
-		"budget extension B2 refused by=\"person\"", "budget extension B3 approved by=\"person\" kind=board", "budget: 120.00 dollars, 55.18 left"} {
-		if !strings.Contains(audit.String(), line) {
-			t.Errorf("audit lacks %q:\n%s", line, audit)
+	if line := " 0.00 dollars (13.55 over the budget, which only advises)"; !strings.Contains(audit.String(), line) {
+		t.Errorf("audit lacks %q:\n%s", line, audit)
+	}
+	// What is not used comes back as before.
+	for _, id := range []string{first, second, third} {
+		if _, err := w.EndSession(context.Background(), id, "stopped", "test", store.Actor{Agent: "test"}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	// A restart starts from the setting again.
-	again := NewWithOptions(s.path, Options{Write: true, Executable: fakeAF(t), SettingsPath: s.settings.path, Getenv: s.getenv})
-	defer again.Close()
-	if m := again.budget(context.Background()); m.Total != 100 || m.Next != 20 {
-		t.Errorf("after a restart: %+v", m)
+	if b := s.budget(context.Background()); b.Left != 100 || b.Over != 0 || b.Reserved != 0 {
+		t.Errorf("settled: %+v", b)
+	}
+	// A session that has run and has no goal ready has nothing to advise on.
+	form = draftSettingsJSON{}
+	getJSON(t, h, "/api/board/sessions/"+second+"/settings", &form)
+	if form.Advisory != nil {
+		t.Errorf("advice on a session that has ended: %+v", form.Advisory)
 	}
 }
 
-// A request whose start has room again without an extension stops waiting.
-func TestBudgetRequestLapses(t *testing.T) {
-	_, h, w, _, draft := dollarServer(t)
-	a, b := draft(mixedModels), draft(mixedModels)
-	startSession(t, h, a)
-	if st, _ := startSession(t, h, b); st != http.StatusTooManyRequests {
-		t.Fatalf("second = %d", st)
+// Many starts of the most that can be counted do not wrap the counts round.
+func TestStartsPastTheBudgetDoNotOverflow(t *testing.T) {
+	left, taken := tokenBudget, 0
+	for range maxStartsTotal {
+		left, taken = left-maxAmount, taken+maxAmount
 	}
-	addSessionRun(t, w, a, "R1", 1, 1000)
-	if _, err := w.EndSession(context.Background(), a, "stopped", "test", store.Actor{Agent: "test"}); err != nil {
-		t.Fatal(err)
-	}
-	if out := budgetNow(t, h); out.Requests[0].State != requestLapsed || out.Budget.Reserved != 0 {
-		t.Errorf("%+v", out)
-	}
-	if st, _ := post(t, h, "/api/budget/requests/B1", map[string]any{"approve": true}); st != http.StatusConflict {
-		t.Errorf("approving a lapsed request = %d", st)
+	if left >= 0 || taken <= 0 || (money{base: maxBudgetUSD * micro, spent: taken}).left() >= 0 {
+		t.Errorf("wrapped round: %d left, %d taken", left, taken)
 	}
 }
 
-// An agent's refused start is recorded for the person, and tells the agent
-// only that it was refused.
-func TestAgentIsNotOfferedMore(t *testing.T) {
+// An agent's start past the budget goes ahead too, and nothing tells it so.
+func TestAnAgentIsNotTold(t *testing.T) {
 	_, h, _, _, draft := dollarServer(t, func(o *Options) { o.AgentMayStart = true })
 	startSession(t, h, draft(mixedModels))
 	st, out := startSession(t, h, draft(mixedModels), asAgent("helper")...)
-	if st != http.StatusTooManyRequests || out["code"] != codeLimit {
+	if st != http.StatusAccepted {
 		t.Fatalf("= %d %v", st, out)
 	}
 	js, _ := json.Marshal(out)
-	for _, word := range []string{"budget", "extension", "extend", "request", "approve", "dollar", "usd", "$", "price"} {
+	for _, word := range []string{"budget", "advisory", "advice", "over", "dollar", "usd", "$", "price"} {
 		if strings.Contains(strings.ToLower(string(js)), word) {
-			t.Errorf("the refusal says %q: %s", word, js)
+			t.Errorf("the answer says %q: %s", word, js)
 		}
-	}
-	if b := budgetNow(t, h); len(b.Requests) != 1 || b.Requests[0].By != "agent helper" {
-		t.Errorf("requests: %+v", b.Requests)
 	}
 }
 
@@ -260,8 +228,8 @@ func TestNoRouteShowsAnAgentWhatIsLeftToSpend(t *testing.T) {
 	root := corpusRoot(t, s)
 	sess := draft(mixedModels)
 	startSession(t, h, sess)
-	if st, out := startSession(t, h, draft(mixedModels)); st != http.StatusTooManyRequests || out["request"] == nil {
-		t.Fatalf("the person's second start = %d %v", st, out) // leaves a request
+	if st, out := startSession(t, h, draft(mixedModels)); st != http.StatusAccepted || !adviceOf(t, out).Over {
+		t.Fatalf("the person's second start = %d %v", st, out)
 	}
 	run := map[string]any{"root": root, "task": "count", "model": "odd", "max_turns": 1, "policy": "none"} // odd has no price
 	ask := func(method, target string, body any, opts ...reqOpt) (int, string) {
@@ -274,7 +242,7 @@ func TestNoRouteShowsAnAgentWhatIsLeftToSpend(t *testing.T) {
 		return rec.Code, rec.Body.String()
 	}
 	reads := []struct{ method, target string }{
-		{http.MethodGet, "/api/budget"}, {http.MethodGet, "/api/launch/changes"}, {http.MethodGet, "/api/board/waiting"},
+		{http.MethodGet, "/api/budget"}, {http.MethodGet, "/api/launch/changes"},
 		{http.MethodGet, "/api/settings"}, {http.MethodPost, "/api/launch/preview/run"}, {http.MethodPost, "/api/launch/run"},
 	}
 	for _, x := range reads {
@@ -291,7 +259,7 @@ func TestNoRouteShowsAnAgentWhatIsLeftToSpend(t *testing.T) {
 		}
 		waitJobIfAny(t, h)
 	}
-	for _, target := range []string{"/api/launch/job", "/api/launch/options", "/api/session", "/api/endpoints"} {
+	for _, target := range []string{"/api/launch/job", "/api/launch/options", "/api/session", "/api/endpoints", "/api/board/waiting"} {
 		if st, body := ask(http.MethodGet, target, nil, asAgent("helper")...); st != http.StatusOK || ofMoney.MatchString(body) {
 			t.Errorf("GET %s for an agent = %d %s", target, st, body)
 		}
@@ -321,25 +289,30 @@ func TestNoRouteShowsAnAgentWhatIsLeftToSpend(t *testing.T) {
 			t.Errorf("GET %s for the person = %d %.300s", target, st, body)
 		}
 	}
-	// Refusals: for money, for tokens and for calls.
-	refused := func(what string) {
+	// Past the money, the tokens and the calls: only the person is told.
+	past := func(what string) {
 		t.Helper()
 		st, body := ask(http.MethodPost, "/api/launch/run", run, asAgent("helper")...)
-		if st != http.StatusTooManyRequests || ofMoney.MatchString(body) {
+		if st != http.StatusAccepted || ofMoney.MatchString(body) || strings.Contains(body, "_over") {
 			t.Errorf("an agent's start with no %s left = %d %s", what, st, body)
 		}
-		if st, body = ask(http.MethodPost, "/api/launch/run", run); st != http.StatusTooManyRequests || !strings.Contains(body, "budget") {
+		waitJobIfAny(t, h)
+		if st, body = ask(http.MethodPost, "/api/launch/run", run); st != http.StatusAccepted || !strings.Contains(body, `"over":true`) {
 			t.Errorf("the person's start with no %s left = %d %s", what, st, body)
+		}
+		waitJobIfAny(t, h)
+		if st, body = ask(http.MethodGet, "/api/launch/changes", nil, asAgent("helper")...); st != http.StatusOK || strings.Contains(body, "_over") {
+			t.Errorf("changes for an agent with no %s left = %d %s", what, st, body)
 		}
 	}
 	for what, left := range map[string]*int{"tokens": &s.limits.tokensLeft, "calls": &s.limits.callsLeft} {
 		was := *left
 		*left = 1
-		refused(what)
+		past(what)
 		*left = was
 	}
 	s.limits.usdTaken += 100 * micro
-	refused("money")
+	past("money")
 }
 
 func waitJobIfAny(t *testing.T, h http.Handler) {
@@ -350,7 +323,7 @@ func waitJobIfAny(t *testing.T, h http.Handler) {
 	}
 }
 
-// A settings file that cannot be read is no reason to spend the default.
+// With a settings file that cannot be read, no price or endpoint is known.
 func TestAnUnreadableSettingsFileStartsNothing(t *testing.T) {
 	s, h, _, _, draft := dollarServer(t)
 	low := 60.0
@@ -375,17 +348,17 @@ func TestAnUnreadableSettingsFileStartsNothing(t *testing.T) {
 		defer s.limits.mu.Unlock()
 		return s.checkStartLocked(r, spec)
 	}
-	// 64.82 dollars do not fit in 60, but would in the default 100.
-	if c := check(); c.code != codeBudget {
-		t.Fatalf("with the file = %d %q %s", c.status, c.code, c.msg)
+	// 64.82 dollars are more than 60, which only advises.
+	if c := check(); c.status != 0 || c.advisory == nil || !c.advisory.Over || c.advisory.Budget != low {
+		t.Fatalf("with the file = %d %q %s %+v", c.status, c.code, c.msg, c.advisory)
 	}
 	if err := os.WriteFile(s.settings.path, []byte(`{"budget_usd": 60,`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if b := s.budget(context.Background()); b.Total > low || b.Left > low || b.Next > low/extensionShare {
+	if b := s.budget(context.Background()); b.Base > low || b.Left > low {
 		t.Errorf("a file that cannot be read makes the budget %+v", b)
 	}
-	if c := check(); c.status != http.StatusServiceUnavailable || !strings.Contains(c.msg, "settings file cannot be read") {
+	if c := check(); c.status != http.StatusServiceUnavailable || c.advisory != nil || !strings.Contains(c.msg, "settings file cannot be read") {
 		t.Errorf("a start = %d %q %s", c.status, c.code, c.msg)
 	}
 	s.agentMayStart = true
@@ -429,54 +402,28 @@ func TestAnAgentCannotChangeTheBudgetOrPrices(t *testing.T) {
 }
 
 // Nothing on a job's channel reaches the budget.
-func TestAJobCannotExtendTheBudget(t *testing.T) {
+func TestAJobCannotReachTheBudget(t *testing.T) {
 	js := reflect.TypeFor[store.JobStore]()
 	for i := range js.NumMethod() {
-		if n := strings.ToLower(js.Method(i).Name); strings.Contains(n, "budget") || strings.Contains(n, "exten") {
+		if n := strings.ToLower(js.Method(i).Name); strings.Contains(n, "budget") {
 			t.Errorf("jobs may call %s", js.Method(i).Name)
 		}
 	}
-	w, err := store.Open(t.TempDir() + "/af.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	conn, _ := jobtest.Raw(t, w, jobstore.ChatScope("chat", ""), func(string, ...any) {})
-	body := `{"id":1,"method":"ApproveExtension","args":["B1",true]}`
-	conn.Write(append([]byte{0, 0, 0, byte(len(body))}, body...))
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if n <= 4 && err == nil {
-		m, e := conn.Read(buf[n:])
-		n, err = n+m, e
-	}
-	if err != nil || !strings.Contains(string(buf[:n]), "refused") && !strings.Contains(string(buf[:n]), "unknown") {
-		t.Errorf("answer %q, %v", buf[:n], err)
-	}
 }
 
-// Whatever a job records, by any method it has, the budget does not grow: a
-// request that waits stays unanswered, and more is spent, never less.
-func TestWhatAJobRecordsDoesNotAnswerABudgetRequest(t *testing.T) {
+// Whatever a job records, by any method it has, the budget does not grow:
+// more is spent, never less.
+func TestWhatAJobRecordsDoesNotRaiseTheBudget(t *testing.T) {
 	_, h, w, _, draft := dollarServer(t)
 	startSession(t, h, draft(mixedModels))
-	if st, _ := startSession(t, h, draft(mixedModels)); st != http.StatusTooManyRequests {
-		t.Fatalf("second = %d", st)
-	}
-	before := budgetNow(t, h)
+	before := budgetNow(t, h).Budget
 	ctx := context.Background()
 	c := jobtest.ConnectQuiet(t, w, jobstore.ChatScope("chat", ""))
 	c.CreateRunWith(ctx, store.Run{ID: "C1", ConfigJSON: `{"budget_usd":1000}`, RunLinks: store.RunLinks{AgentRole: "chat"}}, store.Provenance{})
-	c.MergeRunConfig(ctx, "C1", map[string]any{"budget_usd": 1000, "extensions": 5})
+	c.MergeRunConfig(ctx, "C1", map[string]any{"budget_usd": 1000})
 	n := -1_000_000_000
 	c.RecordCall(ctx, store.Call{RunID: "C1", Step: 1, InputTokens: &n, OutputTokens: &n})
-	for _, id := range []string{before.Requests[0].ID, before.Requests[0].Session} {
-		c.AnswerDecision(ctx, id, before.Requests[0].ID, "approve", "", "person", store.Actor{Agent: "person"})
-		c.AppendEvent(ctx, store.Event{SessionID: id, Type: "budget_extended", Agent: "person", DataJSON: `{"approve":true}`})
-	}
-	after := budgetNow(t, h)
-	if after.Budget.Total != before.Budget.Total || after.Budget.Left > before.Budget.Left || after.Budget.Extensions != 0 || after.Requests[0].State != requestPending {
+	if after := budgetNow(t, h).Budget; after.Base != before.Base || after.Left > before.Left {
 		t.Errorf("before %+v\nafter %+v", before, after)
 	}
 }
@@ -533,8 +480,8 @@ func TestDollarSettlement(t *testing.T) {
 	}
 }
 
-// A model with no price starts all the same when it fits, and says so in the
-// answer, the refusal and the payloads.
+// A model with no price starts all the same, and says so in the answer, the
+// advice and the payloads.
 func TestUnpricedModel(t *testing.T) {
 	const note = "priced at the fallback rate: no price set for odd"
 	_, h, w, _, draft := dollarServer(t)
@@ -549,9 +496,24 @@ func TestUnpricedModel(t *testing.T) {
 	if d.EstimatedCost != nil || !d.CostAtFallback || d.FallbackCost == nil || !strings.HasPrefix(d.PriceNote, "priced at the fallback rate: no price set for m") || d.Runs[0].EstimatedCost != nil {
 		t.Errorf("session cost: %+v", d.costJSON)
 	}
-	st, out = startSession(t, h, draft(func(c *board.Config) { c.Worker.Model = "odd" }))
-	if st != http.StatusTooManyRequests || !strings.Contains(out["error"].(string), "It is "+note+"; a price is set in Settings, in setup mode") {
-		t.Errorf("refused = %d %v", st, out)
+	// The advice names the model and the roles that have it, and what it is
+	// counted at: the dearest price on its endpoint and an unknown window.
+	odd := draft(func(c *board.Config) { mixedModels(c); c.Planner.Model, c.Reviewer.Model = "odd", "odd" })
+	var form draftSettingsJSON
+	getJSON(t, h, "/api/board/sessions/"+odd+"/settings", &form)
+	if form.Advisory == nil {
+		t.Fatal("no advice in the form")
+	}
+	st, out = startSession(t, h, odd)
+	if st != http.StatusAccepted {
+		t.Fatalf("= %d %v", st, out)
+	}
+	for where, a := range map[string]advisoryJSON{"the form": *form.Advisory, "the answer": adviceOf(t, out)} {
+		want := []unpricedJSON{{Model: "odd", Roles: []string{"planner", "reviewer"}, Input: 4, Output: 20, Tokens: ceilTokens}}
+		if !reflect.DeepEqual(a.Unpriced, want) || !strings.Contains(a.Text, `No price is set for "odd" (planner, reviewer), so it is counted at the dearest rate here, `+
+			`$4 in and $20 out per million tokens, with up to 200,000 input tokens in each call: check the name, or set its price in Server settings`) {
+			t.Errorf("%s: %+v", where, a)
+		}
 	}
 }
 
@@ -616,7 +578,7 @@ func TestPriceSettings(t *testing.T) {
 		!strings.Contains(out, `"budget_usd":25.5`) || !strings.Contains(out, `"input_price_per_mtok":0,`) {
 		t.Errorf("save = %d %s", st, out)
 	}
-	if m := s.budget(context.Background()); m.Base != 25.5 || m.Next != 5.1 {
+	if m := s.budget(context.Background()); m.Base != 25.5 || m.Left != 25.5 {
 		t.Errorf("budget: %+v", m)
 	}
 	if r, ok := s.prices().of("default", "model-a"); !ok || r != (rate{}) {
